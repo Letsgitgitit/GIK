@@ -21,3 +21,57 @@ DATATABLE (
 )
 
 // Sort: P5W X2 Product[Product] by Order · P5W X2 Row[Row] by Order · P5W Sponsored[Option] by Order.
+
+
+
+
+EVALUATE
+SUMMARIZECOLUMNS (
+    'P5W X2 Row'[Order], 'P5W X2 Row'[Row], 'P5W X2 Product'[Product],
+    TREATAS ( { 1 }, 'P6W Activity Window'[Weeks] ),
+    "Cell", [P5 X2 Cell], "Colour", [P5 X2 Cell Colour] )
+ORDER BY 'P5W X2 Row'[Order], 'P5W X2 Product'[Product]
+
+// ---- X2 ------------------------------------------------------------------------------
+EVALUATE
+ADDCOLUMNS (
+    CROSSJOIN ( VALUES ( 'P5W X2 Product'[Product] ), VALUES ( 'P6W Activity Window'[Weeks] ) ),
+    "End", [P5 X End],
+    "Notional", [P5 X Notional], "NotionalBase", [P5 X Notional Base], "NotionalΔ", [P5 X Notional Δ],
+    "Deals", [P5 X Deals], "DealsBase", [P5 X Deals Base], "DealsΔ", [P5 X Deals Δ],
+    "Tenor", [P5 X Tenor], "TenorNorm", [P5 X Tenor Norm] )
+ORDER BY 'P5W X2 Product'[Product], 'P6W Activity Window'[Weeks]
+
+// ---- X3 ------------------------------------------------------------------------------
+EVALUATE
+CALCULATETABLE (
+    ADDCOLUMNS (
+        VALUES ( 'P5W X2 Product'[Product] ),
+        "P5 Deals", [P5 X Deals],
+        "P6 Deals", VAR _p = 'P5W X2 Product'[Product] RETURN CALCULATE ( [P6 X Deals], TREATAS ( { _p }, 'P6W Activity Product'[Product] ) ),
+        "P5 Notional", [P5 X Notional],
+        "P6 Notional", VAR _p = 'P5W X2 Product'[Product] RETURN CALCULATE ( [P6 X Notional], TREATAS ( { _p }, 'P6W Activity Product'[Product] ) ),
+        "P5 Tenor", [P5 X Tenor],
+        "P6 Tenor", VAR _p = 'P5W X2 Product'[Product] RETURN CALCULATE ( [P6 X Tenor], TREATAS ( { _p }, 'P6W Activity Product'[Product] ) ),
+        "P5 End", [P5 X End], "P6 End", [P6 X End] ),
+    DIM_COUNTERPARTY[HF Scope] = "Hedge fund",
+    TREATAS ( { 1 }, 'P6W Activity Window'[Weeks] ),
+    TREATAS ( { "Include" }, 'P5W IntraGroup'[Option] ),
+    TREATAS ( { "Out" }, 'P5W Sponsored'[Option] ) )
+ORDER BY 'P5W X2 Product'[Product]
+
+// ---- X4 ------------------------------------------------------------------------------
+EVALUATE
+SUMMARIZECOLUMNS (
+    'P5W X2 Row'[Order], 'P5W X2 Product'[Product],
+    TREATAS ( { 8 }, 'P6W Activity Window'[Weeks] ),
+    "Cell", [P5 X2 Cell] )
+
+// ---- X5 ------------------------------------------------------------------------------
+EVALUATE
+ADDCOLUMNS (
+    CALCULATETABLE ( VALUES ( 'P5W X2 Product'[Product] ), 'P5W X2 Product'[Product] IN { "Repo", "Rev repo" } ),
+    "Deals In", CALCULATE ( [P5 X Deals], TREATAS ( { "In" }, 'P5W Sponsored'[Option] ) ),
+    "Deals Out", CALCULATE ( [P5 X Deals], TREATAS ( { "Out" }, 'P5W Sponsored'[Option] ) ),
+    "Notional In", CALCULATE ( [P5 X Notional], TREATAS ( { "In" }, 'P5W Sponsored'[Option] ) ),
+    "Notional Out", CALCULATE ( [P5 X Notional], TREATAS ( { "Out" }, 'P5W Sponsored'[Option] ) ) )
