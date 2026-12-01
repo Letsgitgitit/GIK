@@ -1,0 +1,23 @@
+
+P5W X2 Product =
+-- Matrix columns. Repo = 17A (BuySell B), Rev repo = 17B (BuySell S), as P6a.
+DATATABLE (
+    "Product", STRING, "Order", INTEGER,
+    { { "FX", 1 }, { "Rates", 2 }, { "Credit", 3 }, { "Repo", 4 }, { "Rev repo", 5 } }
+)
+
+P5W X2 Row =
+-- Matrix rows.
+DATATABLE (
+    "Row", STRING, "Order", INTEGER,
+    { { "Notional", 1 }, { "Deals", 2 }, { "Tenor/Norm", 3 } }
+)
+
+P5W Sponsored =
+-- Sponsored (FICC / DTCC) repo in / out of the Repo and Rev repo columns. Default In.
+DATATABLE (
+    "Option", STRING, "Order", INTEGER,
+    { { "In", 1 }, { "Out", 2 } }
+)
+
+// Sort: P5W X2 Product[Product] by Order · P5W X2 Row[Row] by Order · P5W Sponsored[Option] by Order.
