@@ -1,0 +1,1792 @@
+"""ISDA / CSA Master Tracker - all-in-one runner.
+
+Run inside your sandbox:
+    python tracker_run.py <agreement>.json [<agreement>_part2.json] [<other>.json ...] [--apply-safe-fixes] [--dry-run]
+
+What it does
+  1. Builds a blank ISDA_CSA_Master_Tracker.xlsx (fields, lists, matrix, deep dive, validation).
+  2. Loads every JSON file given (files with the same agreement_id are merged - use for part 1 / part 2).
+  3. Writes review_<Agreement_ID>_<time>.csv per agreement (ERROR / WARN / REVIEW / FIXED / INFO).
+"""
+import json
+import os
+import re
+import runpy
+import sys
+import tempfile
+
+SOURCES = {}
+
+SOURCES['dictionary.py'] = r'''"""Field dictionary + controlled lists for the ISDA / CSA Master Tracker.
+
+Single source of truth: the workbook, the extraction prompt/skeleton and the
+validator are all generated from this file.
+
+Conventions
+- Party codes are Bank / Cpty / Both, never Party A / Party B (the bank is not
+  always Party A in the documents).
+- Scope "Both" = one agreement-level row; "Each" = one row for Bank and one for Cpty
+  (for collateral fields the row party = the party whose threshold / MTA / rights it is).
+- Tier per sub-type: R = required (search for it); O = not targeted (record only if seen,
+  else status "Out of scope").
+"""
+
+SUBTYPES = [
+    # code, segment, description
+    ("HF", "Hedge Fund", "Hedge fund (master / feeder / standalone)"),
+    ("SP-FUND", "Sponsor / PE", "Sponsor fund-level entity (fund, aggregator, sub-line borrower)"),
+    ("SP-PORTCO", "Sponsor / PE", "Sponsor-owned portfolio company (acquisition / LBO hedging)"),
+    ("FI-BANK", "Financial Institution", "Bank / broker-dealer"),
+    ("FI-INS", "Financial Institution", "Insurance / reinsurance"),
+    ("FI-AM", "Financial Institution", "Asset manager signing as agent (SMA / mandates)"),
+    ("CORP", "Corporate", "Corporate (non-sponsor)"),
+]
+SUBTYPE_CODES = [s[0] for s in SUBTYPES]
+
+LISTS = {
+    "L_Status": ["Present", "Not elected", "Silent", "Not found", "Illegible", "Out of scope"],
+    "L_Confidence": ["High", "Medium", "Low"],
+    "L_Party": ["Bank", "Cpty", "Both"],
+    "L_Affected": ["Bank", "Cpty", "Both", "Either"],
+    "L_YN": ["Yes", "No"],
+    "L_SubType": SUBTYPE_CODES,
+    "L_MasterForm": ["ISDA 2002", "ISDA 1992 Multicurrency", "ISDA 1992 Local Currency",
+                     "FBF 2013", "FBF 2007", "FBF 2001", "AFB 1994", "Other"],
+    "L_GovLaw": ["New York", "English", "French", "Irish", "German", "Japanese", "Other"],
+    "L_JurisClause": ["Exclusive", "Non-exclusive", "Not specified"],
+    "L_Ccy": ["USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "HKD", "SGD", "Other"],
+    "L_Period": ["1M", "3M", "6M", "12M", "YTD", "Since peak", "Other"],
+    "L_Unit": ["Calendar days", "Business days", "LBD", "Months", "Years", "Count"],
+    "L_Incorp": ["Cayman Islands", "Delaware", "New York", "Other US state", "BVI", "Bermuda",
+                 "Luxembourg", "Ireland", "England & Wales", "Jersey", "Guernsey", "France",
+                 "Netherlands", "Canada", "Other"],
+    "L_EntityType": ["Exempted LP", "LP", "LLC", "Corporation", "Ltd company", "SCSp / SCS",
+                     "ICAV", "SICAV / SICAF", "SAS / SA", "Trust", "Other"],
+    "L_CrossType": ["Cross default", "Cross acceleration"],
+    "L_CloseOut": ["Close-out Amount", "Market Quotation / Second Method",
+                   "Market Quotation / First Method", "Loss / Second Method",
+                   "Loss / First Method", "FBF replacement value", "Other"],
+    "L_ATESettle": ["One Affected Party (standard)", "Mid-market (two Affected Parties)", "Other"],
+    "L_Netting": ["All transactions", "All transactions (with carve-outs)",
+                  "Per agreed groups only", "Not applicable"],
+    "L_CalcAgent": ["Bank", "Cpty", "Each party", "Third party"],
+    "L_CSAForm": ["2016 VM CSA (NY)", "2016 VM CSA (English, transfer)", "1994 NY CSA (legacy)",
+                  "1995 English CSA (legacy)", "2018 IM CSA / CSD", "FBF Collateral Annex", "Other"],
+    "L_CSADir": ["Two-way", "One-way (Cpty posts)", "One-way (Bank posts)"],
+    "L_Collateral": ["Cash (single ccy)", "Cash (multi ccy)", "Cash + govt bonds",
+                     "Cash + govt + other securities", "Other"],
+    "L_Rehyp": ["Full", "Restricted", "None", "Title transfer"],
+    "L_Custody": ["Held by secured party", "Third-party custodian", "Tri-party", "Custodian permitted"],
+    "L_ValAgent": ["Bank", "Cpty", "Party making the demand", "Other"],
+    "L_SettleTiming": ["Same day", "Same day (cut-off)", "T+1", "T+2", "Other"],
+    "L_Dispute": ["Standard", "Modified"],
+    "L_FallbackTrig": ["EoD", "EoD or TE", "ATE", "Rating downgrade", "Specified Condition", "Other"],
+    "L_ICRanking": ["Super senior", "Pari passu senior", "Senior (behind RCF)", "Junior", "Unsecured"],
+    "L_Frequency": ["Monthly", "Quarterly", "Semi-annual", "Annual", "On request"],
+    "L_Severity": ["High", "Medium", "Low", "Favourable"],
+    "L_Favoured": ["Bank", "Cpty", "Neutral", "Unclear"],
+    "L_FlagStatus": ["Open", "Monitoring", "Closed"],
+    "L_SourceQuality": ["Searchable", "Scan", "Mixed", "Migrated from prior analysis"],
+}
+
+ALL = set(SUBTYPE_CODES)
+FUNDS = {"HF", "SP-FUND", "FI-AM"}
+HFAM = {"HF", "FI-AM"}
+PORTCO = {"SP-PORTCO"}
+PORTCO_CORP = {"SP-PORTCO", "CORP"}
+REGULATED = {"FI-BANK", "FI-INS"}
+
+SECTIONS = {
+    "A": "Identity & documents",
+    "B": "Events of Default",
+    "C": "Additional Termination Events",
+    "D": "Close-out & termination mechanics",
+    "E": "Credit support (CSA)",
+    "F": "Secured / intercreditor",
+    "G": "Information covenants",
+    "H": "Regulatory & protocols",
+}
+
+# Columns a field may use besides Status/evidence.
+# value columns: Amount, Ccy, Pct, Period, Number, Unit, Date, Choice, Text,
+#                Fallback_Amount, Fallback_Trigger, Affected_Party
+F = []
+
+
+def fld(fid, sec, name, scope, cols, lst, req, look, look_fbf, guide, why, matrix=None, rep=False):
+    F.append(dict(id=fid, sec=sec, name=name, scope=scope, cols=cols, list=lst or "",
+                  req=req, look=look, look_fbf=look_fbf, guide=guide, why=why,
+                  matrix=matrix, repeatable=rep))
+
+
+# ---------------------------------------------------------------- A identity
+fld("A_INCORP", "A", "Jurisdiction of incorporation (Cpty)", "Both", "Choice", "L_Incorp", ALL,
+    "Schedule preamble / opening paragraph; Part 2 tax representations (residence); signature block",
+    "Conditions particulières – comparution des parties",
+    "Where the contracting entity is organised – not where the manager sits.",
+    "Drives which netting / collateral enforceability opinion applies.", matrix="Incorp.")
+fld("A_ENTITY_TYPE", "A", "Legal form (Cpty)", "Both", "Choice", "L_EntityType", ALL,
+    "Schedule preamble", "Comparution des parties",
+    "Legal form as stated in the documents.", "Context for insolvency regime and recourse.")
+fld("A_MULTI_ENTITY", "A", "Multiple counterparty entities / several liability", "Both", "Choice,Text", "L_YN", FUNDS,
+    "Schedule preamble; Part 5 'several and not joint'", "Comparution / clause de solidarité",
+    "Yes if more than one counterparty entity signs; state whether liability is several or joint.",
+    "Several liability means limits and exposure must be set per entity.")
+fld("A_IM", "A", "Investment manager / agent", "Both", "Text", "", FUNDS,
+    "Schedule Part 4/5 'Investment Manager', 'Agent', 'Authorised Representative'", "Mandataire / société de gestion",
+    "Name of the manager or agent and capacity (agent / not contracting in own name).",
+    "Manager-linked ATEs and authority to trade depend on it.")
+fld("A_GP", "A", "General partner / fund manager entity", "Both", "Text", "", {"SP-FUND"},
+    "Schedule preamble; Part 4; fund representations", "Comparution / gérant",
+    "GP or manager entity acting for the fund.", "GP removal and LPA changes are key sponsor-fund triggers.")
+fld("A_CSP", "A", "Credit Support Provider / guarantor", "Each", "Text", "", ALL,
+    "Schedule Part 4(f)/(g) 'Credit Support Provider'", "Garant / Document de garantie",
+    "Name of guarantor or 'None'. If None: status Not elected.",
+    "Whether there is recourse beyond the contracting entity.", matrix="Guarantor / CSP")
+fld("A_CSD", "A", "Credit Support Documents", "Each", "Text", "", ALL,
+    "Schedule Part 4(f) 'Credit Support Document'", "Documents de garantie",
+    "List the documents (guarantee, pledge, CSA if a CSD, control agreement).",
+    "Defines what triggers Credit Support Default.")
+fld("A_MASTER_FORM", "A", "Master agreement form", "Both", "Choice", "L_MasterForm", ALL,
+    "Cover page of the master agreement; Part 5 amendments importing 2002 terms (hybrid)",
+    "Page de garde / Convention-cadre FBF",
+    "Form as signed. Hybrids (1992 importing Close-out Amount) go in Note.",
+    "Determines default close-out mechanics.", matrix="Master")
+fld("A_GOV_LAW", "A", "Governing law", "Both", "Choice", "L_GovLaw", ALL,
+    "Schedule Part 4(h) 'Governing Law'", "Droit applicable", "Governing law of the master agreement.",
+    "Insolvency and enforceability analysis.", matrix="Law")
+fld("A_JURIS", "A", "Jurisdiction clause", "Both", "Choice,Text", "L_JurisClause", ALL,
+    "Section 13(b) as amended in Part 4/5", "Attribution de juridiction",
+    "Exclusive / non-exclusive and which courts.", "Where enforcement action can be brought.")
+fld("A_TERM_CCY", "A", "Termination currency", "Both", "Choice", "L_Ccy", ALL,
+    "Schedule Part 1 'Termination Currency'", "Devise de résiliation", "", "Currency of the close-out claim.")
+fld("A_MULTIBRANCH", "A", "Multibranch party", "Each", "Choice,Text", "L_YN", ALL,
+    "Schedule Part 4(d) 'Multibranch Party'", "Établissements / succursales",
+    "Yes/No per party; list offices in Text without street addresses.", "Booking branch and netting scope.")
+fld("A_LTD_RECOURSE", "A", "Limited recourse / ring-fencing", "Both", "Choice,Text", "L_YN", FUNDS,
+    "Schedule Part 5 'Limited Recourse', 'Non-Recourse', 'Ring-fenced'", "Recours limité",
+    "Yes if recourse is limited to the entity's (or a portfolio's) assets; say to whom recourse is excluded.",
+    "Recovery limited to the contracting entity in a default.", matrix="Ltd recourse")
+
+# ---------------------------------------------------------------- B EoDs
+fld("B_FTP_GRACE", "B", "Failure to pay / deliver grace period", "Both", "Number,Unit,Text", "", ALL,
+    "Section 5(a)(i) as amended in Part 5 or amendment agreements", "Défaut de paiement – délai",
+    "Record only if changed from the printed form (2002: 1 LBD; 1992: 3 LBD); otherwise status Silent. Tiered grace periods: longest in Number, detail in Text.",
+    "Time before a missed payment becomes an EoD.")
+fld("B_CROSS_DEFAULT", "B", "Cross Default", "Each", "Amount,Ccy,Pct,Text", "", ALL,
+    "Schedule Part 1(c) 'Cross Default' and 'Threshold Amount'", "Défaut croisé – Seuil",
+    "Fixed threshold in Amount+Ccy; % thresholds in Pct (0.03 = 3%) with basis in Text ('of NAV', 'of shareholders' equity'). If both, fill both.",
+    "Early-warning trigger from other creditors.", matrix="Cross default")
+fld("B_CROSS_TYPE", "B", "Cross default vs cross acceleration", "Both", "Choice,Text", "L_CrossType", ALL,
+    "Section 5(a)(vi) as amended in Part 5 (deletion of 'or becoming capable of being declared')", "Défaut croisé – rédaction",
+    "Cross acceleration if the trigger needs actual acceleration / deletion of 'capable of being declared'.",
+    "Cross acceleration fires much later than cross default.")
+fld("B_SPEC_INDEBT", "B", "Specified Indebtedness definition / carve-outs", "Both", "Text", "", ALL,
+    "Schedule Part 1(c) / Part 5 'Specified Indebtedness'", "Endettement visé",
+    "Exclusions (deposits, repo, sec lending, prime brokerage…) and per-party differences.",
+    "Carve-outs can make cross default blind to most of a fund's leverage.")
+fld("B_CSD_EOD", "B", "Credit Support Default modifications", "Both", "Text", "", ALL,
+    "Section 5(a)(iii) as amended in Part 5; CSA Para 13", "Défaut de garantie",
+    "Changes to the standard EoD (e.g. good-faith disputes excluded).", "Whether a failed margin call is a clean EoD.")
+fld("B_BANKRUPTCY", "B", "Bankruptcy modifications", "Both", "Text", "", ALL,
+    "Section 5(a)(vii) as amended in Part 5", "Procédures collectives",
+    "Any narrowing of the bankruptcy limbs.", "Speed of action on insolvency.")
+fld("B_SPEC_TX", "B", "Default under Specified Transaction", "Both", "Text", "", ALL,
+    "Section 5(a)(v) and 'Specified Transaction' definition as amended", "Défaut sur opérations visées",
+    "Scope of transactions and any requirement for full acceleration / cure period.",
+    "Cross-product default reach.")
+fld("B_SPEC_ENTITY", "B", "Specified Entities", "Each", "Text", "", ALL,
+    "Schedule Part 1(a) 'Specified Entity'", "Entités visées",
+    "Entities whose defaults count. 'None / not applicable' = status Not elected.",
+    "Whether affiliate defaults flow through.")
+fld("B_CEUM", "B", "Credit Event Upon Merger", "Each", "Choice,Text", "L_YN", ALL,
+    "Section 5(b)(v) / Schedule Part 1(d)", "Fusion / restructuration",
+    "Yes/No per party; note any narrowing of limbs.", "Protection against restructuring into a weaker entity.")
+fld("B_AET", "B", "Automatic Early Termination", "Each", "Choice", "L_YN", ALL,
+    "Schedule Part 1(e) 'Automatic Early Termination'", "Résiliation automatique",
+    "Yes = elected for that party; No = status Not elected.",
+    "Whether close-out on insolvency is automatic or needs a notice.", matrix="AET")
+fld("B_OTHER_EOD", "B", "Other EoD / non-standard EoD provision", "Both", "Text", "", ALL,
+    "Part 5 and amendment agreements – anything modifying Section 5(a) not captured above (incl. §3(b) changes)",
+    "Cas de défaut additionnels", "One row per provision (Seq 1, 2, 3…).", "Final-sweep capture.", rep=True)
+
+# ---------------------------------------------------------------- C ATEs
+ATE_LOOK = "Schedule Part 1 'Additional Termination Events' (often Part 1(g)/(h)) and amendment agreements"
+ATE_FBF = "Cas de résiliation additionnels"
+fld("C_NAV_1M", "C", "NAV decline – monthly", "Both", "Pct,Period,Text,Affected_Party", "L_Period", HFAM,
+    ATE_LOOK, ATE_FBF,
+    "Decline stored as positive magnitude (0.25 = 25% fall). Text: NAV basis (fund NAV, NAV per share, excl. redemptions).",
+    "Primary objective close-out trigger for funds.", matrix="NAV 1M")
+fld("C_NAV_3M", "C", "NAV decline – quarterly (3M)", "Both", "Pct,Period,Text,Affected_Party", "L_Period", HFAM,
+    ATE_LOOK, ATE_FBF, "As NAV monthly.", "Catches steady bleed below the monthly trigger.", matrix="NAV 3M")
+fld("C_NAV_12M", "C", "NAV decline – annual (12M / YTD)", "Both", "Pct,Period,Text,Affected_Party", "L_Period", HFAM,
+    ATE_LOOK, ATE_FBF, "Use Period 12M or YTD (vs prior 31-Dec).", "Longer-horizon erosion.", matrix="NAV 12M")
+fld("C_NAV_OTHER", "C", "NAV decline – other period", "Both", "Pct,Period,Text,Affected_Party", "L_Period", HFAM,
+    ATE_LOOK, ATE_FBF, "Any other lookback (6M, since peak…).", "Completeness of NAV triggers.", rep=True)
+fld("C_NAV_FLOOR", "C", "NAV floor", "Both", "Amount,Ccy,Pct,Text,Affected_Party", "", HFAM,
+    ATE_LOOK, ATE_FBF,
+    "Absolute floor in Amount+Ccy; relative floor in Pct with reference and reset rule in Text.",
+    "Absolute size protection.", matrix="NAV floor")
+fld("C_NAV_REPORTING", "C", "Failure to deliver NAV / reports", "Both", "Number,Unit,Text,Affected_Party", "", HFAM,
+    ATE_LOOK, ATE_FBF, "Cure period in Number+Unit.", "Without NAV the NAV triggers can't be monitored.")
+fld("C_KEY_PERSON", "C", "Key person event", "Both", "Number,Unit,Text,Affected_Party", "", FUNDS,
+    ATE_LOOK, ATE_FBF,
+    "Number of key persons and roles, replacement window in Number+Unit. Never write individuals' names – use roles (CIO, founder…).",
+    "Concentration risk on individuals.", matrix="Key person")
+fld("C_IM_CHANGE", "C", "Change / removal of investment manager", "Both", "Text,Affected_Party", "", FUNDS,
+    ATE_LOOK, ATE_FBF, "Trigger, safe harbours, objection window.", "Manager is the real credit for most funds.",
+    matrix="IM change")
+fld("C_IMA_TERM", "C", "IMA termination", "Both", "Text,Affected_Party", "", HFAM,
+    ATE_LOOK, ATE_FBF, "If the same provision as IM change, describe here and reference it in IM change.", "")
+fld("C_REDEMPTION", "C", "Redemption suspension / gating", "Both", "Text,Affected_Party", "", HFAM,
+    ATE_LOOK, ATE_FBF, "Suspension of redemptions, gates, side-pockets.", "Classic early sign of fund distress.")
+fld("C_FUND_DOCS", "C", "Change to fund / constitutional documents", "Both", "Text,Affected_Party", "", FUNDS,
+    ATE_LOOK, ATE_FBF, "Amendments to offering docs / LPA adversely affecting capacity.", "")
+fld("C_REG_STATUS", "C", "Loss of licence / regulatory status", "Both", "Text,Affected_Party", "", FUNDS | REGULATED,
+    ATE_LOOK, ATE_FBF, "Party or manager losing authorisation.", "")
+fld("C_ERISA", "C", "ERISA / plan assets", "Both", "Text,Affected_Party", "", {"HF", "SP-FUND"},
+    ATE_LOOK + "; Part 5 ERISA representations", ATE_FBF, "", "US plan-asset issues can force termination.")
+fld("C_UNCALLED", "C", "Uncalled commitments / investor default", "Both", "Amount,Ccy,Pct,Text,Affected_Party", "", {"SP-FUND"},
+    ATE_LOOK, ATE_FBF,
+    "Minimum uncalled commitments (Amount or Pct of total), investor default thresholds.",
+    "Uncalled capital is the real collateral of a sponsor fund.", matrix="Uncalled cap.")
+fld("C_FUND_TERM", "C", "Fund term / investment period end / dissolution", "Both", "Date,Text,Affected_Party", "", {"SP-FUND"},
+    ATE_LOOK, ATE_FBF, "End of commitment period or fund term as a trigger; date if fixed.", "")
+fld("C_SUBLINE", "C", "Subscription facility event", "Both", "Text,Affected_Party", "", {"SP-FUND"},
+    ATE_LOOK, ATE_FBF, "Termination, acceleration or default under the fund's subscription line.",
+    "Sponsor-fund hedges are usually tied to the sub-line.", matrix="Sub-line event")
+fld("C_GP_REMOVAL", "C", "GP / manager removal", "Both", "Text,Affected_Party", "", {"SP-FUND"},
+    ATE_LOOK, ATE_FBF, "For-cause / no-fault removal of GP or manager under the LPA.", "")
+fld("C_CHANGE_CONTROL", "C", "Change of control", "Both", "Text,Affected_Party", "", PORTCO_CORP,
+    ATE_LOOK, ATE_FBF, "Sponsor ceasing to control; link to facility definition if incorporated.",
+    "Exit of the sponsor changes the credit.", matrix="Change of control")
+fld("C_FACILITY", "C", "Senior facility repayment / refinancing / acceleration", "Both", "Text,Affected_Party", "", PORTCO,
+    ATE_LOOK + "; hedging letter / facility agreement if included", ATE_FBF,
+    "Hedge terminates when the hedged loan is repaid, refinanced or accelerated.",
+    "Determines if the hedge survives a refinancing.", matrix="Facility event")
+fld("C_LENDER_STATUS", "C", "Bank ceases to be lender / hedge counterparty", "Both", "Text,Affected_Party", "", PORTCO,
+    ATE_LOOK, ATE_FBF, "", "Loss of secured status if the bank exits the facility.", matrix="Lender status")
+fld("C_RATING_CPTY", "C", "Rating downgrade – counterparty", "Both", "Text,Affected_Party", "", PORTCO_CORP | REGULATED,
+    ATE_LOOK, ATE_FBF, "Trigger level per agency.", "")
+fld("C_SOLVENCY", "C", "Solvency / regulatory capital ratio", "Both", "Pct,Text,Affected_Party", "", REGULATED,
+    ATE_LOOK, ATE_FBF, "Ratio level in Pct; ratio name in Text.", "")
+fld("C_RATING_BANK", "C", "Rating downgrade – Bank", "Both", "Text,Affected_Party", "", ALL,
+    ATE_LOOK, ATE_FBF, "Trigger level per agency, cure, ceasing to be rated.",
+    "Our own downgrade fires across many counterparties at once.", matrix="Bank rating ATE")
+fld("C_ILLEG_FM", "C", "Illegality / Force Majeure modifications", "Both", "Text,Affected_Party", "", ALL,
+    "Section 5(b)(i)/(ii) and Part 5 (impossibility ATEs)", "Illégalité / force majeure", "", "")
+fld("C_OTHER_ATE", "C", "Other ATE", "Both", "Text,Affected_Party", "", ALL,
+    ATE_LOOK, ATE_FBF, "One row per ATE not captured above (Seq 1, 2, 3…).", "Final-sweep capture.", rep=True)
+
+# ---------------------------------------------------------------- D close-out
+fld("D_CLOSEOUT", "D", "Payment measure on early termination", "Both", "Choice,Text", "L_CloseOut", ALL,
+    "1992: Schedule Part 1 'Payments on Early Termination'; 2002: Section 6(e) (Close-out Amount) unless amended in Part 5",
+    "Calcul de la soulte de résiliation",
+    "A 2002 MA uses Close-out Amount unless the Schedule says otherwise – flag any contradiction.",
+    "How the close-out claim is priced.", matrix="Close-out")
+fld("D_ATE_SETTLE", "D", "Settlement basis on one-sided ATEs", "Both", "Choice,Text", "L_ATESettle", ALL,
+    ATE_LOOK + " – look for 'as if two Affected Parties' / mid-market", ATE_FBF,
+    "Mid-market if the ATE is settled as if both parties were Affected.",
+    "Mid-market removes the one-sided pricing benefit.", matrix="ATE settlement")
+fld("D_TERM_WINDOW", "D", "Time limit to exercise termination right", "Both", "Number,Unit,Text", "", ALL,
+    "Part 5 – termination waivers, 'deemed waived', right of Cpty to compel ETD designation",
+    "Délai d'exercice / renonciation",
+    "Days after which the right to terminate lapses; what starts the clock.",
+    "Missed windows permanently lose the right to close out.", matrix="Termination window")
+fld("D_STANDSTILL", "D", "Mandatory notice before designating ETD (standstill)", "Both", "Number,Unit,Text", "", ALL,
+    "Part 1 ATE wording and Part 5 – prior notice periods before an ETD can be designated",
+    "Préavis avant résiliation",
+    "Longest standstill in Number+Unit; which events it applies to in Text.",
+    "Exposure keeps building during the standstill.", matrix="Standstill")
+fld("D_SETOFF", "D", "Set-off", "Both", "Choice,Text", "L_YN", ALL,
+    "Section 6(f) (2002) or Part 5 'Set-off'", "Compensation",
+    "Yes if contractual set-off applies; scope (cross-agreement, affiliates) in Text.",
+    "Ability to reduce the claim with other amounts owed.", matrix="Set-off")
+fld("D_PAY_NETTING", "D", "Multiple transaction payment netting", "Both", "Choice,Text", "L_Netting", ALL,
+    "Schedule Part 4(i) / Section 2(c)(ii)", "Compensation des paiements", "", "Settlement exposure.")
+fld("D_OET", "D", "Optional early termination / break clause", "Both", "Number,Unit,Date,Text", "", PORTCO_CORP,
+    "Schedule Part 5 or Confirmations 'Optional Early Termination', 'Mutual Put'", "Résiliation anticipée optionnelle",
+    "First break in Number+Unit (Years) or Date; mutual or one-way in Text.", "Caps effective tenor of long-dated hedges.",
+    matrix="Break clause")
+fld("D_TRANSFER", "D", "Transfer / novation / orderly termination rights", "Both", "Text", "", ALL,
+    "Section 7 as amended in Part 5; 'Orderly Termination', 'Transfer Period', pre-consented novation",
+    "Cession / transfert",
+    "Rights that let Cpty move trades away or delay close-out.", "Can block or delay close-out.")
+fld("D_SUSP_CAP", "D", "Cap on suspension of payments (Condition End Date)", "Both", "Number,Unit,Text", "", ALL,
+    "Section 2(a)(iii) as amended in Part 5 ('Condition End Date', resumption notice)", "Suspension des paiements",
+    "Max days the non-defaulting party can withhold payments.", "Limits leverage in a workout.")
+fld("D_CALC_AGENT", "D", "Calculation Agent", "Both", "Choice,Text", "L_CalcAgent", ALL,
+    "Schedule Part 4(e) 'Calculation Agent'", "Agent de calcul", "", "")
+fld("D_LIABILITY", "D", "Limitation of liability", "Both", "Text", "", FUNDS,
+    "Part 5 'Limitation of Liability', 'Excluded Persons'", "Limitation de responsabilité", "", "")
+fld("D_OTHER", "D", "Other non-standard provision", "Both", "Text", "", ALL,
+    "Part 5 and amendments – anything affecting close-out not captured above", "Autres dispositions",
+    "One row per provision (Seq 1, 2, 3…).", "Final-sweep capture.", rep=True)
+
+# ---------------------------------------------------------------- E CSA
+CSA_LOOK = "CSA Paragraph 13 (NY) / Paragraph 11 (English)"
+CSA_FBF = "Annexe de remise en garantie – conditions particulières"
+fld("E_CSA", "E", "Credit support in place", "Both", "Choice,Text", "L_YN", ALL,
+    "Document list; CSA cover page", "Annexe de remise en garantie", "", "Collateralised or not.", matrix="CSA")
+fld("E_CSA_FORM", "E", "CSA form", "Both", "Choice,Text", "L_CSAForm", ALL,
+    "CSA cover page", CSA_FBF, "If both a VM and an IM document exist, choose VM here and capture IM in E_IM_REG.",
+    "", matrix="CSA form")
+fld("E_DIRECTION", "E", "Direction", "Both", "Choice", "L_CSADir", ALL, CSA_LOOK, CSA_FBF, "", "",
+    matrix="Direction")
+fld("E_THRESHOLD", "E", "Threshold", "Each", "Amount,Ccy,Text,Fallback_Amount,Fallback_Trigger", "", ALL,
+    CSA_LOOK + " 'Threshold'", CSA_FBF,
+    "Amount as a plain number. Ratings-linked grids: current level in Amount, grid in Text. If the document drops it (e.g. to zero on EoD) fill Fallback_Amount + Fallback_Trigger.",
+    "Uncollateralised exposure allowed.", matrix="Threshold")
+fld("E_MTA", "E", "Minimum Transfer Amount", "Each", "Amount,Ccy,Text,Fallback_Amount,Fallback_Trigger", "", ALL,
+    CSA_LOOK + " 'Minimum Transfer Amount'", CSA_FBF,
+    "Write exactly what the document says even if it looks like a typo; explain in Note and set confidence Low.",
+    "Residual uncollateralised exposure.", matrix="MTA")
+fld("E_ROUNDING", "E", "Rounding", "Both", "Amount,Ccy,Text", "", ALL, CSA_LOOK + " 'Rounding'", CSA_FBF, "", "")
+fld("E_IA", "E", "Independent Amount", "Each", "Amount,Ccy,Pct,Text", "", ALL,
+    CSA_LOOK + " 'Independent Amount'; Confirmations", CSA_FBF,
+    "Row party = party that posts the IA. Fixed amount in Amount; % of notional in Pct; 'per Confirmation' in Text.",
+    "Buffer above MtM – key for funds.", matrix="IA")
+fld("E_IM_REG", "E", "Regulatory initial margin (UMR) documents", "Both", "Choice,Text", "L_YN", ALL,
+    "Document list; 2018 IM CSA / CSD; custodian control agreements", "Marge initiale réglementaire", "", "")
+fld("E_ELIGIBLE", "E", "Eligible collateral", "Each", "Choice,Text", "L_Collateral", ALL,
+    CSA_LOOK + " 'Eligible Collateral', 'Eligible Currency'", CSA_FBF,
+    "Row party = party that posts. Category in Choice; detail and valuation % in Text.",
+    "Liquidity of what we receive.", matrix="Eligible coll.")
+fld("E_HAIRCUTS", "E", "Haircuts / valuation percentages", "Both", "Text", "", ALL,
+    CSA_LOOK + " 'Valuation Percentage', 'FX Haircut'", CSA_FBF, "", "")
+fld("E_REHYP", "E", "Rehypothecation / use of collateral", "Each", "Choice,Text", "L_Rehyp", ALL,
+    CSA_LOOK + " Paragraph 6(c)", CSA_FBF,
+    "Row party = party HOLDING the collateral (its right to reuse). Title transfer CSAs = 'Title transfer'.",
+    "Whether collateral can fund us.", matrix="Rehyp")
+fld("E_CUSTODY", "E", "Custody / segregation", "Each", "Choice,Text", "L_Custody", ALL,
+    CSA_LOOK + " 'Custodian'; Control Agreement", CSA_FBF,
+    "Row party = party holding the collateral.", "Access to collateral in a default.")
+fld("E_VAL_AGENT", "E", "Valuation Agent", "Both", "Choice,Text", "L_ValAgent", ALL, CSA_LOOK + " 'Valuation Agent'",
+    CSA_FBF, "", "")
+fld("E_SETTLE", "E", "Transfer timing", "Both", "Choice,Text", "L_SettleTiming", ALL,
+    CSA_LOOK + " 'Transfer Timing', 'Regular Settlement Day', 'Notification Time'", CSA_FBF,
+    "Cut-off times in Text.", "Speed of margin collection.", matrix="Settlement")
+fld("E_INTEREST", "E", "Interest on cash collateral", "Both", "Text", "", ALL,
+    CSA_LOOK + " 'Interest Rate'", CSA_FBF, "Rate, spread, negative interest, frequency.", "")
+fld("E_DISPUTE", "E", "Dispute resolution", "Both", "Choice,Text", "L_Dispute", ALL,
+    CSA_LOOK + " 'Resolution Time', Paragraph 5 amendments", CSA_FBF,
+    "Modified if split-the-difference or thresholds apply.", "Collateral we can collect during disputes.")
+fld("E_SPEC_COND", "E", "ATEs are Specified Conditions", "Each", "Choice,Text", "L_YN", ALL,
+    "NY CSA Para 13 'Specified Condition'; English CSA – usually not applicable", CSA_FBF,
+    "Row party = the Affected Party. Yes = an ATE on that party lets the other suspend collateral transfers.",
+    "Margin freeze on ATE without designating an ETD.", matrix="ATE = Spec. Cond.")
+fld("E_CURE", "E", "CSA transfer failure cure period", "Both", "Number,Unit,Text", "", ALL,
+    "NY CSA Paragraph 7 as amended in Para 13", CSA_FBF, "Only if changed from standard (2 LBD transfer failure).", "")
+fld("E_RATING_LINKED", "E", "Ratings-linked threshold / MTA", "Both", "Text", "", PORTCO_CORP | REGULATED,
+    CSA_LOOK, CSA_FBF, "Grid in Text.", "")
+fld("E_OTHER", "E", "Other non-standard CSA provision", "Both", "Text", "", ALL, CSA_LOOK, CSA_FBF,
+    "One row per provision (Seq 1, 2, 3…).", "Final-sweep capture.", rep=True)
+
+# ---------------------------------------------------------------- F secured
+SEC_LOOK = "Hedging letter / facility agreement / intercreditor agreement (if in the document pack); Schedule Part 5 references to them"
+fld("F_SECURED", "F", "Secured hedging", "Both", "Choice,Text", "L_YN", PORTCO, SEC_LOOK, "Sûretés",
+    "If the pack does not contain the facility or intercreditor, status Not found and say so in Note.",
+    "Recovery depends on security, not the ISDA.", matrix="Secured")
+fld("F_SECURITY_DOCS", "F", "Security / facility documents referenced", "Both", "Text", "", PORTCO, SEC_LOOK, "Sûretés",
+    "Names and dates of facility / intercreditor / security documents.", "")
+fld("F_RANKING", "F", "Ranking under intercreditor", "Both", "Choice,Text", "L_ICRanking", PORTCO, SEC_LOOK,
+    "Rang", "", "Recovery waterfall.", matrix="IC ranking")
+fld("F_VOTING", "F", "Hedge counterparty voting / enforcement rights", "Both", "Text", "", PORTCO, SEC_LOOK, "", "", "")
+fld("F_TERM_RESTRICT", "F", "Restrictions on hedge termination", "Both", "Text", "", PORTCO, SEC_LOOK, "",
+    "Cases where the intercreditor limits our right to terminate / close out.",
+    "Can override ISDA termination rights.")
+fld("F_HEDGE_POLICY", "F", "Hedging requirements / restrictions", "Both", "Text", "", PORTCO, SEC_LOOK, "",
+    "Mandatory hedging %, permitted hedging, hedge counterparty eligibility.", "")
+
+# ---------------------------------------------------------------- G info
+fld("G_FIN_STMTS", "G", "Annual financial statements", "Both", "Number,Unit,Text", "", ALL,
+    "Schedule Part 3 'Documents to be delivered'", "Remise de documents",
+    "Days after year-end in Number+Unit; audited or not in Text.", "Monitoring.")
+fld("G_INTERIM", "G", "Interim / NAV statements", "Both", "Choice,Number,Unit,Text", "L_Frequency", FUNDS,
+    "Schedule Part 3", "Remise de documents", "Frequency in Choice; deadline in Number+Unit.",
+    "Feeds NAV trigger monitoring.")
+fld("G_OTHER_REPORTS", "G", "Other reporting (investor / LP / risk reports)", "Both", "Text", "", FUNDS,
+    "Schedule Part 3", "Remise de documents", "", "")
+fld("G_NOTIFY", "G", "Obligation to notify EoD / ATE", "Both", "Choice,Text", "L_YN", ALL,
+    "Section 3(b) / Part 5 notification covenants", "Obligation d'information", "", "Self-reporting of triggers.")
+
+# ---------------------------------------------------------------- H regulatory
+fld("H_REG_CLASS", "H", "EMIR / Dodd-Frank classification", "Both", "Text", "", ALL,
+    "Schedule Part 7 / protocol adherence; EMIR NFC representation", "Statut réglementaire", "", "")
+fld("H_STAY", "H", "Resolution stay protocols", "Both", "Text", "", ALL,
+    "Part 5/7 – ISDA Resolution Stay Protocols, QFC rules, jurisdictional modules", "Suspension (résolution)", "", "")
+fld("H_BAILIN", "H", "Bail-in recognition", "Both", "Choice,Text", "L_YN", ALL,
+    "Part 5/7 – Article 55 BRRD bail-in clause / protocol", "Renflouement interne", "", "")
+
+FIELDS = F
+FIELD_BY_ID = {f["id"]: f for f in F}
+
+# Recap matrix: (field_id, party mode) — label comes from the field's matrix label.
+# party mode: Both / Each / Cpty / Bank
+MATRIX_GROUPS = [
+    ("Identity", [("A_INCORP", "Both"), ("A_MASTER_FORM", "Both"), ("A_GOV_LAW", "Both"),
+                  ("A_CSP", "Cpty"), ("A_LTD_RECOURSE", "Both")]),
+    ("Events of Default", [("B_CROSS_DEFAULT", "Each"), ("B_AET", "Each")]),
+    ("ATEs – funds", [("C_NAV_1M", "Both"), ("C_NAV_3M", "Both"), ("C_NAV_12M", "Both"),
+                      ("C_NAV_FLOOR", "Both"), ("C_KEY_PERSON", "Both"), ("C_IM_CHANGE", "Both"),
+                      ("C_UNCALLED", "Both"), ("C_SUBLINE", "Both")]),
+    ("ATEs – PortCo", [("C_CHANGE_CONTROL", "Both"), ("C_FACILITY", "Both"), ("C_LENDER_STATUS", "Both")]),
+    ("ATE on Bank", [("C_RATING_BANK", "Both")]),
+    ("Close-out", [("D_CLOSEOUT", "Both"), ("D_ATE_SETTLE", "Both"), ("D_TERM_WINDOW", "Both"),
+                   ("D_STANDSTILL", "Both"), ("D_SETOFF", "Both"), ("D_OET", "Both")]),
+    ("CSA", [("E_CSA", "Both"), ("E_CSA_FORM", "Both"), ("E_DIRECTION", "Both"), ("E_THRESHOLD", "Each"),
+             ("E_MTA", "Each"), ("E_IA", "Cpty"), ("E_ELIGIBLE", "Cpty"), ("E_REHYP", "Bank"),
+             ("E_SETTLE", "Both"), ("E_SPEC_COND", "Cpty")]),
+    ("Secured", [("F_SECURED", "Both"), ("F_RANKING", "Both")]),
+]
+'''
+
+SOURCES['build_workbook.py'] = r'''"""Build the ISDA / CSA Master Tracker workbook from dictionary.py (+ example data).
+
+Usage:  python build_workbook.py [output.xlsx] [--empty]
+        --empty  -> template without the Client 1-3 worked examples
+"""
+import sys
+import datetime as dt
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.utils import get_column_letter as L
+from openpyxl.worksheet.datavalidation import DataValidation
+from openpyxl.worksheet.table import Table, TableStyleInfo
+from openpyxl.formatting.rule import FormulaRule
+from openpyxl.workbook.defined_name import DefinedName
+from openpyxl.comments import Comment
+
+import dictionary as D
+
+OUT = next((a for a in sys.argv[1:] if not a.startswith("--")), "ISDA_CSA_Master_Tracker.xlsx")
+EMPTY = "--empty" in sys.argv
+if not EMPTY:
+    import examples as EX
+
+
+def step(msg):
+    print(f"[build] {msg}", flush=True)
+
+
+# ------------------------------------------------------------------ styles
+GREEN = "006A4E"
+GREEN_LIGHT = "E8F1EC"
+GREEN_MID = "BFD9CB"
+GREY = "6B7B73"
+GREY_LIGHT = "F2F2F2"
+AMBER = "FFF2CC"
+RED_LIGHT = "F8D7DA"
+FONT = "Arial"
+
+f_base = Font(name=FONT, size=9)
+f_bold = Font(name=FONT, size=9, bold=True)
+f_hdr = Font(name=FONT, size=9, bold=True, color="FFFFFF")
+f_title = Font(name=FONT, size=14, bold=True, color=GREEN)
+f_sub = Font(name=FONT, size=9, italic=True, color=GREY)
+f_formula = Font(name=FONT, size=9, color="000000")
+f_blue = Font(name=FONT, size=9, color="0000FF")
+fill_hdr = PatternFill("solid", fgColor=GREEN)
+fill_hdr_f = PatternFill("solid", fgColor=GREY)
+fill_band = PatternFill("solid", fgColor=GREEN_LIGHT)
+fill_mid = PatternFill("solid", fgColor=GREEN_MID)
+fill_input = PatternFill("solid", fgColor="FFFDE7")
+fill_grey = PatternFill("solid", fgColor=GREY_LIGHT)
+wrap = Alignment(wrap_text=True, vertical="top")
+center = Alignment(horizontal="center", vertical="center", wrap_text=True)
+thin = Side(style="thin", color="D0D7D3")
+box = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+MAXR = 20000          # Terms rows covered by names / formulas
+MAXAG = 100           # agreements shown on matrix / validation
+
+wb = Workbook()
+wb.remove(wb.active)
+
+
+def header(ws, row, labels, formula_cols=(), widths=None, height=30):
+    for i, lab in enumerate(labels, 1):
+        c = ws.cell(row=row, column=i, value=lab)
+        c.font = f_hdr
+        c.fill = fill_hdr_f if i in formula_cols else fill_hdr
+        c.alignment = center
+        c.border = box
+    ws.row_dimensions[row].height = height
+    if widths:
+        for i, w in enumerate(widths, 1):
+            ws.column_dimensions[L(i)].width = w
+
+
+def name(nm, ref):
+    wb.defined_names[nm] = DefinedName(nm, attr_text=ref)
+
+
+def title(ws, text, sub=None):
+    ws["A1"] = text
+    ws["A1"].font = f_title
+    if sub:
+        ws["A2"] = sub
+        ws["A2"].font = f_sub
+
+
+# ================================================================== README
+step("README")
+ws = wb.create_sheet("README")
+ws.sheet_view.showGridLines = False
+ws.column_dimensions["A"].width = 3
+ws.column_dimensions["B"].width = 28
+ws.column_dimensions["C"].width = 110
+ws["B1"] = "ISDA / CSA Master Tracker"
+ws["B1"].font = f_title
+ws["B2"] = f"Template v1 · generated {dt.date.today():%d-%b-%Y} · one fact, entered once, in a typed field"
+ws["B2"].font = f_sub
+readme = [
+    ("HOW IT WORKS", None),
+    ("Data sheets", "Agreements (one row per agreement) · Terms (one row per agreement × field × party) · Red Flags. These are the only sheets anyone types or pastes into."),
+    ("Views", "Recap Matrix (one row per agreement, key terms) · Deep Dive (pick an agreement, see every field) · Validation (what still needs a human). All formulas – never type into them."),
+    ("Reference", "Dictionary (every field: type, allowed list, where to look, segment tiers) · Lists (controlled vocabularies). Change fields here, not in the views."),
+    ("CONVENTIONS", None),
+    ("Parties", "Bank / Cpty / Both – never Party A / Party B, because the bank is not always Party A. Agreements!Bank_Label records which label the bank has in the documents."),
+    ("Amounts", "Plain numbers in Amount (250000, not '250k' / 'USD 250,000'); ISO code in Ccy. Displays format themselves."),
+    ("Percentages", "Decimals in Pct (0.25 = 25%). NAV declines are stored as positive magnitudes (0.25 = a 25% fall). Lookback in Period."),
+    ("Days", "Number + Unit (Calendar days / Business days / LBD)."),
+    ("'Drops to zero'", "Fallback_Amount + Fallback_Trigger (e.g. MTA 250000 USD, fallback 0 on 'EoD or TE')."),
+    ("Choice vs Text", "Choice = value from the field's list (dropdown). Text = short detail. Note = commentary / anomalies. Only Text, Note and Excerpt are free text."),
+    ("Status (required)", "Present – elected / specified, value filled · Not elected – explicitly disapplied · Silent – documents don't address it, printed-form default applies (for ATEs: no such ATE) · Not found – should be there, couldn't locate → human · Illegible – found but unreadable scan → human · Out of scope – not targeted for this sub-type."),
+    ("Confidence", "High / Medium / Low. Amounts read from scans: at most Medium unless the figure appears twice. Anything that looks like a typo: Low, with explanation in Note."),
+    ("Evidence", "Doc (which document, e.g. 'Amendment 2 (07-Mar-2023)'), Clause, Page (if shown), Excerpt (short verbatim text). Amended_By = the document that set the current value."),
+    ("Repeatable fields", "'Other EoD', 'Other ATE', 'Other non-standard provision', 'NAV decline – other period': one row per item, Seq 1, 2, 3… Matrix shows Seq 1; Deep Dive shows Seq 1-5."),
+    ("Segment tiers", "Dictionary columns HF … CORP: R = required (search for it), O = not targeted (record only if seen, otherwise status 'Out of scope'). Tier shows per row in Terms."),
+    ("ADDING AN AGREEMENT", None),
+    ("1", "Add a row in Agreements (Agreement_ID convention: <short name>-<master>-<year>, e.g. C4-ISDA-2024; pick Sub_Type)."),
+    ("2", "Add its Terms rows (from the extraction output, or by pasting a skeleton block). Keep the grey formula columns filled down (Key, Tier, Display, Check, List)."),
+    ("3", "Open Validation: fix every 'Review' line; filter Terms → Check column for the detail."),
+    ("4", "Add any Red Flags (link Agreement_ID + Field_ID)."),
+    ("COLOUR KEY", None),
+    ("Green header", "Input column – type or paste here."),
+    ("Grey header", "Formula column – fill down, never overwrite."),
+    ("Amber row in Terms", "Check column has an issue."),
+    ("POWER BI", None),
+    ("Load", "Agreements, Terms, Red Flags, Dictionary (Excel tables tblAgreements, tblTerms, tblRedFlags, tblDictionary). Relationships: Agreements[Agreement_ID] 1-* Terms / Red Flags; Dictionary[Field_ID] 1-* Terms / Red Flags. Use typed columns (Amount, Pct, Number…) for measures; Display only for labels."),
+    ("WORKED EXAMPLES", None),
+    ("Clients 1-3", "Migrated from the prior tracker (written analysis, not the signed documents): Doc = 'Prior analysis', confidence Medium, no excerpts. Blank required rows are fields the prior analysis did not cover – they show in Validation on purpose. Individuals' names were not carried over."),
+]
+if EMPTY:
+    readme = readme[:readme.index(("WORKED EXAMPLES", None))]
+r = 4
+for k, v in readme:
+    if v is None:
+        r += 1
+        ws.cell(row=r, column=2, value=k).font = Font(name=FONT, size=10, bold=True, color=GREEN)
+        ws.cell(row=r, column=2).fill = fill_band
+        ws.cell(row=r, column=3).fill = fill_band
+    else:
+        ws.cell(row=r, column=2, value=k).font = f_bold
+        c = ws.cell(row=r, column=3, value=v)
+        c.font = f_base
+        c.alignment = wrap
+        ws.cell(row=r, column=2).alignment = wrap
+    r += 1
+
+# ================================================================== Lists
+step("Lists")
+ws = wb.create_sheet("Lists")
+col = 1
+for nm, vals in D.LISTS.items():
+    ws.cell(row=1, column=col, value=nm).font = f_hdr
+    ws.cell(row=1, column=col).fill = fill_hdr
+    for i, v in enumerate(vals, 2):
+        ws.cell(row=i, column=col, value=v).font = f_base
+    name(nm, f"Lists!${L(col)}$2:${L(col)}${len(vals) + 1}")
+    ws.column_dimensions[L(col)].width = max(14, max(len(str(v)) for v in vals + [nm]) + 2)
+    col += 1
+# L_None (fields without a list)
+ws.cell(row=1, column=col, value="L_None").font = f_hdr
+ws.cell(row=1, column=col).fill = fill_hdr
+ws.cell(row=2, column=col, value="(no list – use Text)").font = f_base
+name("L_None", f"Lists!${L(col)}$2:${L(col)}$2")
+ws.column_dimensions[L(col)].width = 22
+col += 2
+# sub-type table
+for j, h in enumerate(["Sub_Type", "Segment", "Description"]):
+    c = ws.cell(row=1, column=col + j, value=h)
+    c.font = f_hdr
+    c.fill = fill_hdr
+for i, s in enumerate(D.SUBTYPES, 2):
+    for j, v in enumerate(s):
+        ws.cell(row=i, column=col + j, value=v).font = f_base
+name("T_SubTypes", f"Lists!${L(col)}$2:${L(col + 2)}${len(D.SUBTYPES) + 1}")
+ws.column_dimensions[L(col)].width = 12
+ws.column_dimensions[L(col + 1)].width = 22
+ws.column_dimensions[L(col + 2)].width = 55
+ws.freeze_panes = "A2"
+
+# ================================================================== Dictionary
+step("Dictionary")
+ws = wb.create_sheet("Dictionary")
+dcols = ["Field_ID", "Section", "Section_Name", "Field", "Scope", "Value_Columns", "List", "Matrix_Label",
+         "Repeatable", "Look_In_ISDA", "Look_In_FBF", "Guidance", "Why_It_Matters"] + D.SUBTYPE_CODES
+header(ws, 1, dcols, widths=[18, 8, 20, 36, 8, 30, 14, 16, 10, 50, 28, 60, 40] + [9] * 7)
+for i, f in enumerate(D.FIELDS, 2):
+    vals = [f["id"], f["sec"], D.SECTIONS[f["sec"]], f["name"], f["scope"], f["cols"], f["list"],
+            f["matrix"] or "", "Yes" if f["repeatable"] else "No", f["look"], f["look_fbf"], f["guide"], f["why"]]
+    vals += ["R" if s in f["req"] else "O" for s in D.SUBTYPE_CODES]
+    for j, v in enumerate(vals, 1):
+        c = ws.cell(row=i, column=j, value=v)
+        c.font = f_base
+        c.alignment = wrap if j in (4, 6, 10, 11, 12, 13) else Alignment(vertical="top")
+        if j > 13:
+            c.alignment = Alignment(horizontal="center", vertical="top")
+            if v == "R":
+                c.fill = fill_mid
+ndict = len(D.FIELDS) + 1
+tab = Table(displayName="tblDictionary", ref=f"A1:{L(len(dcols))}{ndict}")
+tab.tableStyleInfo = TableStyleInfo(name="TableStyleLight1", showRowStripes=False)
+ws.add_table(tab)
+ws.freeze_panes = "B2"
+DICT_ID = "Dictionary!$A$2:$A$300"
+DICT_TIERS = f"Dictionary!$N$2:${L(len(dcols))}$300"
+DICT_TIER_HDR = f"Dictionary!$N$1:${L(len(dcols))}$1"
+name("D_ID", DICT_ID)
+name("D_List", "Dictionary!$G$2:$G$300")
+name("D_Field", "Dictionary!$D$2:$D$300")
+name("D_Tiers", DICT_TIERS)
+name("D_TierHdr", DICT_TIER_HDR)
+
+# ================================================================== Agreements
+step("Agreements")
+ws = wb.create_sheet("Agreements")
+acols = ["Agreement_ID", "Counterparty", "Sub_Type", "Segment", "Bank_Label", "Agreement_Date",
+         "Latest_Amendment", "Documents", "Source_Quality", "Populated_By", "Populated_On",
+         "Reviewed_By", "Reviewed_On", "Notes"]
+header(ws, 1, acols, formula_cols=(4,), widths=[18, 40, 11, 20, 11, 13, 13, 70, 22, 16, 13, 12, 13, 40])
+ags = [] if EMPTY else EX.AGREEMENTS
+nag = max(len(ags), 1)
+for i in range(2, nag + 2):
+    a = ags[i - 2] if ags else {}
+    for j, k in enumerate(acols, 1):
+        c = ws.cell(row=i, column=j, value=a.get(k))
+        c.font = f_base
+        c.alignment = wrap
+    ws.cell(row=i, column=4, value=f'=IFERROR(VLOOKUP(C{i},T_SubTypes,2,0),"")')
+    for j in (6, 7, 11, 13):
+        ws.cell(row=i, column=j).number_format = "dd-mmm-yyyy"
+tab = Table(displayName="tblAgreements", ref=f"A1:{L(len(acols))}{nag + 1}")
+tab.tableStyleInfo = TableStyleInfo(name="TableStyleLight1", showRowStripes=False)
+ws.add_table(tab)
+ws.freeze_panes = "B2"
+for rng, lst in [("C2:C1000", "L_SubType"), ("E2:E1000", '"Party A,Party B"'), ("I2:I1000", "L_SourceQuality")]:
+    dv = DataValidation(type="list", formula1=f"={lst}" if lst.startswith("L_") else lst, allow_blank=True)
+    ws.add_data_validation(dv)
+    dv.add(rng)
+for rng in ("F2:F1000", "G2:G1000", "K2:K1000", "M2:M1000"):
+    dv = DataValidation(type="date", operator="greaterThan", formula1="1", allow_blank=True)
+    ws.add_data_validation(dv)
+    dv.add(rng)
+name("A_ID", "Agreements!$A$2:$A$1000")
+name("A_Cpty", "Agreements!$B$2:$B$1000")
+name("A_SubType", "Agreements!$C$2:$C$1000")
+name("A_Segment", "Agreements!$D$2:$D$1000")
+name("A_Date", "Agreements!$F$2:$F$1000")
+name("A_Amend", "Agreements!$G$2:$G$1000")
+
+# ================================================================== Terms
+step("Terms – assembling rows")
+TCOLS = ["Key", "Agreement_ID", "Section", "Field_ID", "Field", "Party", "Seq", "Tier", "Status",
+         "Amount", "Ccy", "Pct", "Period", "Number", "Unit", "Date", "Choice", "Text",
+         "Fallback_Amount", "Fallback_Trigger", "Affected_Party", "Confidence", "Doc", "Clause", "Page",
+         "Excerpt", "Note", "Amended_By", "Display", "Check", "List"]
+TC = {k: L(i) for i, k in enumerate(TCOLS, 1)}
+FORMULA_COLS = {1, 8, 29, 30, 31}
+
+rows = []
+if not EMPTY:
+    given = {}
+    for t in EX.TERMS:
+        given[(t["Agreement_ID"], t["Field_ID"], t["Party"], t["Seq"])] = t
+        assert t["Field_ID"] in D.FIELD_BY_ID, t["Field_ID"]
+    used = set()
+    for a in EX.AGREEMENTS:
+        st = a["Sub_Type"]
+        for f in D.FIELDS:
+            parties = ["Both"] if f["scope"] == "Both" else ["Bank", "Cpty"]
+            for p in parties:
+                seqs = sorted({k[3] for k in given if k[:3] == (a["Agreement_ID"], f["id"], p)}) or [1]
+                for s in seqs:
+                    k = (a["Agreement_ID"], f["id"], p, s)
+                    if k in given:
+                        row = dict(given[k])
+                        used.add(k)
+                    else:
+                        row = dict(Agreement_ID=k[0], Field_ID=k[1], Party=p, Seq=s)
+                        if st not in f["req"]:
+                            row["Status"] = "Out of scope"
+                    row["Section"] = f["sec"]
+                    row["Field"] = f["name"]
+                    rows.append(row)
+    missing = set(given) - used
+    assert not missing, f"example rows with wrong party/scope: {missing}"
+step(f"Terms – writing {len(rows)} rows")
+
+ws = wb.create_sheet("Terms")
+widths = {"Key": 14, "Agreement_ID": 15, "Section": 7, "Field_ID": 17, "Field": 32, "Party": 7, "Seq": 5,
+          "Tier": 5, "Status": 11, "Amount": 14, "Ccy": 6, "Pct": 7, "Period": 8, "Number": 8, "Unit": 12,
+          "Date": 11, "Choice": 22, "Text": 45, "Fallback_Amount": 11, "Fallback_Trigger": 12,
+          "Affected_Party": 9, "Confidence": 10, "Doc": 20, "Clause": 14, "Page": 6, "Excerpt": 35,
+          "Note": 40, "Amended_By": 20, "Display": 30, "Check": 30, "List": 12}
+header(ws, 1, TCOLS, formula_cols=FORMULA_COLS, widths=[widths[k] for k in TCOLS])
+c = TC
+
+
+def terms_formulas(r):
+    key = f'=IF({c["Agreement_ID"]}{r}="","",{c["Agreement_ID"]}{r}&"|"&{c["Field_ID"]}{r}&"|"&{c["Party"]}{r}&"|"&{c["Seq"]}{r})'
+    tier = (f'=IFERROR(INDEX(D_Tiers,MATCH({c["Field_ID"]}{r},D_ID,0),'
+            f'MATCH(INDEX(A_SubType,MATCH({c["Agreement_ID"]}{r},A_ID,0)),D_TierHdr,0)),"")')
+    J, K, Lc, M, N, O, P, Q, R_, S, T = (f"{c[x]}{r}" for x in
+                                         ["Amount", "Ccy", "Pct", "Period", "Number", "Unit", "Date", "Choice",
+                                          "Text", "Fallback_Amount", "Fallback_Trigger"])
+    I = f"{c['Status']}{r}"
+    B = f"{c['Agreement_ID']}{r}"
+    SEC = f"{c['Section']}{r}"
+    core = (f'IF(ISNUMBER({J}),TEXT({J},"#,##0")&IF({K}<>""," "&{K},""),'
+            f'IF(ISNUMBER({Lc}),TEXT({Lc},"0%")&IF({M}<>""," "&{M},IF(AND({R_}<>"",LEN({R_})<=30)," "&{R_},"")),'
+            f'IF(ISNUMBER({N}),IF({SEC}="C","Yes – ","")&{N}&IF({O}<>""," "&{O},""),'
+            f'IF(ISNUMBER({P}),TEXT({P},"dd-mmm-yyyy"),'
+            f'IF({Q}<>"",{Q},IF({R_}<>"",IF(LEN({R_})>60,LEFT({R_},57)&"...",{R_}),"Yes"))))))')
+    fb = f'IF({T}<>""," (→ "&IF(ISNUMBER({S}),TEXT({S},"#,##0"),"?")&" on "&{T}&")","")'
+    disp = (f'=IF(OR({B}="",{I}=""),"",IF({I}="Present",{core}&{fb},IF({I}="Not elected","No",'
+            f'IF({I}="Silent","None (silent)",IF({I}="Out of scope","—","⚠ "&{I})))))')
+    H, V, W, X, AE = (f"{c[x]}{r}" for x in ["Tier", "Confidence", "Doc", "Clause", "List"])
+    chk = (f'=IF({B}="","",IF({I}="","Not populated; ",'
+           f'IF(COUNTIF(L_Status,{I})=0,"Status off list; ","")'
+           f'&IF(AND({I}="Present",COUNTA({J},{Lc},{N},{P},{Q},{R_})=0),"Present but no value; ","")'
+           f'&IF(AND({J}<>"",NOT(ISNUMBER({J}))),"Amount not numeric; ","")'
+           f'&IF(AND(ISNUMBER({J}),{K}=""),"Ccy missing; ","")'
+           f'&IF(AND({Lc}<>"",NOT(ISNUMBER({Lc}))),"Pct not numeric; ","")'
+           f'&IF(AND({Q}<>"",IFERROR(COUNTIF(INDIRECT({AE}),{Q}),0)=0),"Choice off list; ","")'
+           f'&IF(AND({I}="Present",{W}="",{X}=""),"No source; ","")'
+           f'&IF({V}="Low","Low confidence; ","")'
+           f'&IF(OR({I}="Not found",{I}="Illegible"),"Needs human review; ","")'
+           f'&IF(AND({H}="R",{I}="Out of scope"),"Required but Out of scope; ","")))')
+    lst = f'=IF({c["Field_ID"]}{r}="","",IFERROR(IF(INDEX(D_List,MATCH({c["Field_ID"]}{r},D_ID,0))="","L_None",INDEX(D_List,MATCH({c["Field_ID"]}{r},D_ID,0))),"L_None"))'
+    return {"Key": key, "Tier": tier, "Display": disp, "Check": chk, "List": lst}
+
+
+nrows = max(len(rows), 1)
+for i in range(nrows):
+    r = i + 2
+    row = rows[i] if rows else {}
+    fx = terms_formulas(r)
+    for j, k in enumerate(TCOLS, 1):
+        v = fx[k] if k in fx else row.get(k)
+        cell = ws.cell(row=r, column=j, value=v)
+        cell.font = f_base
+        if k in ("Text", "Note", "Excerpt", "Display", "Check", "Field"):
+            cell.alignment = Alignment(vertical="top", wrap_text=False)
+    ws.cell(row=r, column=TCOLS.index("Amount") + 1).number_format = "#,##0"
+    ws.cell(row=r, column=TCOLS.index("Fallback_Amount") + 1).number_format = "#,##0"
+    ws.cell(row=r, column=TCOLS.index("Pct") + 1).number_format = "0.0%"
+    ws.cell(row=r, column=TCOLS.index("Date") + 1).number_format = "dd-mmm-yyyy"
+last = nrows + 1
+tab = Table(displayName="tblTerms", ref=f"A1:{L(len(TCOLS))}{last}")
+tab.tableStyleInfo = TableStyleInfo(name="TableStyleLight1", showRowStripes=False)
+ws.add_table(tab)
+ws.freeze_panes = "F2"
+ws.column_dimensions[c["List"]].hidden = True
+
+dvs = [("Status", "=L_Status"), ("Party", "=L_Party"), ("Ccy", "=L_Ccy"), ("Period", "=L_Period"),
+       ("Unit", "=L_Unit"), ("Fallback_Trigger", "=L_FallbackTrig"), ("Affected_Party", "=L_Affected"),
+       ("Confidence", "=L_Confidence"), ("Agreement_ID", "=A_ID"), ("Field_ID", "=D_ID"),
+       ("Choice", f"=INDIRECT(${c['List']}2)")]
+for k, f1 in dvs:
+    dv = DataValidation(type="list", formula1=f1, allow_blank=True)
+    dv.error = "Value not on the list for this column / field"
+    dv.errorTitle = "Off-list value"
+    ws.add_data_validation(dv)
+    dv.add(f"{c[k]}2:{c[k]}{MAXR}")
+for k in ("Amount", "Fallback_Amount", "Number"):
+    dv = DataValidation(type="decimal", operator="greaterThanOrEqual", formula1="0", allow_blank=True)
+    dv.error = "Numbers only (no text, no currency)"
+    ws.add_data_validation(dv)
+    dv.add(f"{c[k]}2:{c[k]}{MAXR}")
+dv = DataValidation(type="decimal", operator="between", formula1="-1", formula2="10", allow_blank=True)
+dv.error = "Decimal: 0.25 = 25%"
+ws.add_data_validation(dv)
+dv.add(f"{c['Pct']}2:{c['Pct']}{MAXR}")
+dv = DataValidation(type="date", operator="greaterThan", formula1="1", allow_blank=True)
+ws.add_data_validation(dv)
+dv.add(f"{c['Date']}2:{c['Date']}{MAXR}")
+
+ws.conditional_formatting.add(f"A2:{L(len(TCOLS) - 1)}{MAXR}",
+                              FormulaRule(formula=[f'AND(${c["Check"]}2<>"",${c["Agreement_ID"]}2<>"")'],
+                                          fill=PatternFill("solid", fgColor=AMBER)))
+ws.conditional_formatting.add(f"A2:{L(len(TCOLS) - 1)}{MAXR}",
+                              FormulaRule(formula=[f'${c["Status"]}2="Out of scope"'],
+                                          font=Font(name=FONT, size=9, color="A0A0A0")))
+
+for nm, k in [("T_Key", "Key"), ("T_Agreement", "Agreement_ID"), ("T_Status", "Status"), ("T_Display", "Display"),
+              ("T_Conf", "Confidence"), ("T_Clause", "Clause"), ("T_Page", "Page"), ("T_Note", "Note"),
+              ("T_Excerpt", "Excerpt"), ("T_Text", "Text"), ("T_Amended", "Amended_By"), ("T_Check", "Check"), ("T_Tier", "Tier"),
+              ("T_Doc", "Doc")]:
+    name(nm, f"Terms!${c[k]}$2:${c[k]}${MAXR}")
+
+# ================================================================== Red Flags
+step("Red Flags")
+ws = wb.create_sheet("Red Flags")
+rcols = ["Flag_ID", "Agreement_ID", "Field_ID", "Field", "Clause", "Issue", "Impact", "Favoured",
+         "Severity", "Action", "Flag_Status", "Raised_On", "Owner", "Source"]
+header(ws, 1, rcols, formula_cols=(4,), widths=[8, 15, 17, 30, 16, 55, 45, 10, 11, 45, 11, 12, 10, 11])
+flags = [] if EMPTY else EX.RED_FLAGS
+nfl = max(len(flags), 1)
+for i in range(nfl):
+    r = i + 2
+    fl = flags[i] if flags else (None,) * 8
+    vals = [f"RF{i + 1:03d}" if flags else None, fl[0], fl[1], f'=IFERROR(INDEX(D_Field,MATCH(C{r},D_ID,0)),"")',
+            fl[2], fl[3], fl[4], fl[5], fl[6], fl[7], "Open" if flags else None,
+            dt.date(2026, 12, 3) if flags else None, None, "Migration" if flags else None]
+    for j, v in enumerate(vals, 1):
+        cell = ws.cell(row=r, column=j, value=v)
+        cell.font = f_base
+        cell.alignment = wrap
+    ws.cell(row=r, column=12).number_format = "dd-mmm-yyyy"
+tab = Table(displayName="tblRedFlags", ref=f"A1:{L(len(rcols))}{nfl + 1}")
+tab.tableStyleInfo = TableStyleInfo(name="TableStyleLight1", showRowStripes=False)
+ws.add_table(tab)
+ws.freeze_panes = "C2"
+for col_, lst in [("B", "A_ID"), ("C", "D_ID"), ("H", "L_Favoured"), ("I", "L_Severity"), ("K", "L_FlagStatus"), ("N", '"Extraction,Manual,Migration"')]:
+    dv = DataValidation(type="list", formula1=lst if lst.startswith('"') else f"={lst}", allow_blank=True)
+    ws.add_data_validation(dv)
+    dv.add(f"{col_}2:{col_}2000")
+for sev, colr in [("High", RED_LIGHT), ("Medium", AMBER), ("Favourable", GREEN_LIGHT)]:
+    ws.conditional_formatting.add("I2:I2000", FormulaRule(formula=[f'$I2="{sev}"'],
+                                                         fill=PatternFill("solid", fgColor=colr)))
+name("RF_Agreement", "'Red Flags'!$B$2:$B$2000")
+name("RF_Severity", "'Red Flags'!$I$2:$I$2000")
+
+# ================================================================== Recap Matrix
+step("Recap Matrix")
+ws = wb.create_sheet("Recap Matrix", 1)
+ws.sheet_view.showGridLines = False
+title(ws, "ISDA / CSA Recap Matrix",
+      "One row per agreement · formulas only – edit Agreements / Terms · '—' out of scope for sub-type · "
+      "'None (silent)' not in documents · '⚠' needs review · B: Bank | C: Cpty when the two differ")
+base = [("Agreement_ID", 15), ("Counterparty", 30), ("Sub-type", 9), ("Agreement date", 11), ("Latest amend.", 11)]
+mcols = []          # (label, field_id, mode, group)
+for grp, items in D.MATRIX_GROUPS:
+    for fid, mode in items:
+        lab = D.FIELD_BY_ID[fid]["matrix"]
+        if mode in ("Cpty", "Bank"):
+            lab += f" ({mode})"
+        mcols.append((lab, fid, mode, grp))
+tail = [("To review", 9), ("High flags", 8)]
+HR = 4
+col = 1
+for lab, w in base:
+    ws.cell(row=HR, column=col, value=lab)
+    ws.column_dimensions[L(col)].width = w
+    col += 1
+first_m = col
+for lab, fid, mode, grp in mcols:
+    ws.cell(row=HR, column=col, value=lab)
+    ws.cell(row=HR, column=col).comment = Comment(f"{fid} – {D.FIELD_BY_ID[fid]['name']}", "tracker")
+    ws.column_dimensions[L(col)].width = 16
+    col += 1
+for lab, w in tail:
+    ws.cell(row=HR, column=col, value=lab)
+    ws.column_dimensions[L(col)].width = w
+    col += 1
+ncol = col - 1
+for j in range(1, ncol + 1):
+    cell = ws.cell(row=HR, column=j)
+    cell.font = f_hdr
+    cell.fill = fill_hdr
+    cell.alignment = center
+    cell.border = box
+ws.row_dimensions[HR].height = 42
+# group band row 3
+gstart = first_m
+for grp, items in D.MATRIX_GROUPS:
+    gend = gstart + len(items) - 1
+    ws.cell(row=3, column=gstart, value=grp)
+    if gend > gstart:
+        ws.merge_cells(start_row=3, start_column=gstart, end_row=3, end_column=gend)
+    for j in range(gstart, gend + 1):
+        ws.cell(row=3, column=j).fill = fill_mid
+        ws.cell(row=3, column=j).border = box
+    ws.cell(row=3, column=gstart).font = f_bold
+    ws.cell(row=3, column=gstart).alignment = center
+    gstart = gend + 1
+
+
+def look(rowref, fid, party):
+    return f'IFERROR(INDEX(T_Display,MATCH({rowref}&"|{fid}|{party}|1",T_Key,0)),"")'
+
+
+for i in range(MAXAG):
+    r = HR + 1 + i
+    ar = i + 2
+    a = f"$A{r}"
+    ws.cell(row=r, column=1, value=f'=IF(Agreements!A{ar}="","",Agreements!A{ar})')
+    ws.cell(row=r, column=2, value=f'=IF({a}="","",Agreements!B{ar})')
+    ws.cell(row=r, column=3, value=f'=IF({a}="","",Agreements!C{ar})')
+    ws.cell(row=r, column=4, value=f'=IF(OR({a}="",Agreements!F{ar}=""),"",Agreements!F{ar})')
+    ws.cell(row=r, column=5, value=f'=IF(OR({a}="",Agreements!G{ar}=""),"",Agreements!G{ar})')
+    ws.cell(row=r, column=4).number_format = "dd-mmm-yy"
+    ws.cell(row=r, column=5).number_format = "dd-mmm-yy"
+    col = first_m
+    for lab, fid, mode, grp in mcols:
+        if mode == "Each":
+            b, cc = look(a, fid, "Bank"), look(a, fid, "Cpty")
+            fx = f'=IF({a}="","",IF({b}={cc},{b},"B: "&{b}&" | C: "&{cc}))'
+        else:
+            fx = f'=IF({a}="","",{look(a, fid, mode)})'
+        ws.cell(row=r, column=col, value=fx)
+        col += 1
+    ws.cell(row=r, column=col, value=(
+        f'=IF({a}="","",COUNTIFS(T_Agreement,{a},T_Status,"Not found")+COUNTIFS(T_Agreement,{a},T_Status,"Illegible")'
+        f'+COUNTIFS(T_Agreement,{a},T_Conf,"Low")+COUNTIFS(T_Agreement,{a},T_Tier,"R",T_Status,""))'))
+    ws.cell(row=r, column=col + 1, value=f'=IF({a}="","",COUNTIFS(RF_Agreement,{a},RF_Severity,"High"))')
+    for j in range(1, ncol + 1):
+        cell = ws.cell(row=r, column=j)
+        cell.font = f_base
+        cell.alignment = Alignment(vertical="top", wrap_text=True)
+        cell.border = box
+        if j >= ncol - 1:
+            cell.alignment = Alignment(horizontal="center", vertical="top")
+ws.freeze_panes = ws.cell(row=HR + 1, column=3)
+rng = f"A{HR + 1}:{L(ncol)}{HR + MAXAG}"
+ws.conditional_formatting.add(f"{L(first_m)}{HR + 1}:{L(ncol - 2)}{HR + MAXAG}",
+                              FormulaRule(formula=[f'ISNUMBER(SEARCH("⚠",{L(first_m)}{HR + 1}))'],
+                                          fill=PatternFill("solid", fgColor=RED_LIGHT)))
+ws.conditional_formatting.add(f"{L(first_m)}{HR + 1}:{L(ncol - 2)}{HR + MAXAG}",
+                              FormulaRule(formula=[f'{L(first_m)}{HR + 1}="—"'],
+                                          font=Font(name=FONT, size=9, color="B0B0B0")))
+ws.conditional_formatting.add(f"{L(ncol - 1)}{HR + 1}:{L(ncol)}{HR + MAXAG}",
+                              FormulaRule(formula=[f'AND(ISNUMBER({L(ncol - 1)}{HR + 1}),{L(ncol - 1)}{HR + 1}>0)'],
+                                          fill=PatternFill("solid", fgColor=AMBER)))
+ws.conditional_formatting.add(rng, FormulaRule(formula=[f'AND($A{HR + 1}<>"",MOD(ROW(),2)=0)'], fill=fill_grey))
+ws.auto_filter.ref = f"A{HR}:{L(ncol)}{HR + MAXAG}"
+
+# ================================================================== Deep Dive
+step("Deep Dive")
+ws = wb.create_sheet("Deep Dive", 2)
+ws.sheet_view.showGridLines = False
+title(ws, "Deep Dive")
+ws["B2"] = "Agreement ▸"
+ws["B2"].font = f_bold
+ws["B2"].alignment = Alignment(horizontal="right")
+first_id = None if EMPTY else EX.AGREEMENTS[0]["Agreement_ID"]
+ws["C2"] = first_id
+ws["C2"].font = Font(name=FONT, size=11, bold=True, color="0000FF")
+ws["C2"].fill = fill_input
+ws["C2"].border = box
+dv = DataValidation(type="list", formula1="=A_ID", allow_blank=True)
+ws.add_data_validation(dv)
+dv.add("C2")
+ws["D2"] = "← pick from the list"
+ws["D2"].font = f_sub
+info = [("Counterparty", '=IFERROR(INDEX(A_Cpty,MATCH($C$2,A_ID,0))&"","")'),
+        ("Sub-type", '=IFERROR(INDEX(A_SubType,MATCH($C$2,A_ID,0))&"","")'),
+        ("Segment", '=IFERROR(INDEX(A_Segment,MATCH($C$2,A_ID,0))&"","")'),
+        ("Agreement date", '=IFERROR(IF(INDEX(A_Date,MATCH($C$2,A_ID,0))="","",INDEX(A_Date,MATCH($C$2,A_ID,0))),"")'),
+        ("Latest amendment", '=IFERROR(IF(INDEX(A_Amend,MATCH($C$2,A_ID,0))="","",INDEX(A_Amend,MATCH($C$2,A_ID,0))),"")')]
+for k, (lab, fx) in enumerate(info):
+    r = 3 + k
+    ws.cell(row=r, column=2, value=lab).font = f_bold
+    ws.cell(row=r, column=2).alignment = Alignment(horizontal="right")
+    ws.cell(row=r, column=3, value=fx).font = f_base
+    ws.cell(row=r, column=3).number_format = "dd-mmm-yyyy"
+    ws.cell(row=r, column=3).alignment = Alignment(horizontal="left")
+SUBT = "$C$4"
+dd_cols = ["Field_ID", "Seq", "Section", "Field", "Tier", "Bank / Both", "Cpty", "Detail", "Status", "Conf.",
+           "Doc", "Clause", "Page", "Note", "Excerpt", "Amended by", "rA", "rB"]
+DH = 9
+header(ws, DH, dd_cols, widths=[16, 5, 5, 34, 5, 26, 26, 50, 14, 8, 16, 14, 6, 40, 35, 18, 5, 5])
+ws.column_dimensions["A"].hidden = False
+ws.column_dimensions["B"].hidden = True
+ws.column_dimensions["Q"].hidden = True
+ws.column_dimensions["R"].hidden = True
+
+
+def joined(nm, r):
+    a_ = f'IF($Q{r}="","",INDEX({nm},$Q{r})&"")'
+    b_ = f'IF($R{r}="","",INDEX({nm},$R{r})&"")'
+    return f'=IF({a_}={b_},{a_},IF({a_}="",{b_},IF({b_}="",{a_},"B: "&{a_}&" | C: "&{b_})))'
+
+
+r = DH + 1
+cur_sec = None
+for f in D.FIELDS:
+    if f["sec"] != cur_sec:
+        cur_sec = f["sec"]
+        ws.cell(row=r, column=3, value=f'{cur_sec} · {D.SECTIONS[cur_sec]}')
+        for j in range(1, len(dd_cols) + 1):
+            ws.cell(row=r, column=j).fill = fill_band
+        ws.cell(row=r, column=3).font = Font(name=FONT, size=10, bold=True, color=GREEN)
+        r += 1
+    for s in (range(1, 6) if f["repeatable"] else [1]):
+        pa = "Both" if f["scope"] == "Both" else "Bank"
+        ws.cell(row=r, column=1, value=f["id"])
+        ws.cell(row=r, column=2, value=s)
+        ws.cell(row=r, column=3, value=f["sec"])
+        ws.cell(row=r, column=4, value=f["name"] + (f" #{s}" if f["repeatable"] else ""))
+        ws.cell(row=r, column=5, value=f'=IF($C$2="","",IFERROR(INDEX(D_Tiers,MATCH($A{r},D_ID,0),MATCH({SUBT},D_TierHdr,0)),""))')
+        ws.cell(row=r, column=17, value=f'=IF($C$2="","",IFERROR(MATCH($C$2&"|"&$A{r}&"|{pa}|"&$B{r},T_Key,0),""))')
+        ws.cell(row=r, column=18, value=(f'=IF($C$2="","",IFERROR(MATCH($C$2&"|"&$A{r}&"|Cpty|"&$B{r},T_Key,0),""))'
+                                         if f["scope"] == "Each" else ""))
+        ws.cell(row=r, column=6, value=f'=IF($Q{r}="","",INDEX(T_Display,$Q{r})&"")')
+        ws.cell(row=r, column=7, value=f'=IF($R{r}="","",INDEX(T_Display,$R{r})&"")')
+        for colno, nm in [(8, "T_Text"), (9, "T_Status"), (10, "T_Conf"), (11, "T_Doc"), (12, "T_Clause"),
+                          (13, "T_Page"), (14, "T_Note"), (15, "T_Excerpt"), (16, "T_Amended")]:
+            ws.cell(row=r, column=colno, value=joined(nm, r))
+        for j in range(1, len(dd_cols) + 1):
+            cell = ws.cell(row=r, column=j)
+            cell.font = f_base
+            cell.alignment = Alignment(vertical="top", wrap_text=j in (4, 6, 7, 8, 14, 15))
+            cell.border = box
+        ws.cell(row=r, column=1).font = Font(name=FONT, size=8, color=GREY)
+        if f["scope"] == "Both":
+            ws.cell(row=r, column=7).fill = fill_grey
+        r += 1
+dd_last = r - 1
+ws.freeze_panes = ws.cell(row=DH + 1, column=5)
+ws.conditional_formatting.add(f"F{DH + 1}:I{dd_last}",
+                              FormulaRule(formula=[f'ISNUMBER(SEARCH("⚠",F{DH + 1}))'],
+                                          fill=PatternFill("solid", fgColor=RED_LIGHT)))
+ws.conditional_formatting.add(f"A{DH + 1}:P{dd_last}",
+                              FormulaRule(formula=[f'$E{DH + 1}="O"'], font=Font(name=FONT, size=9, color="A8A8A8")))
+ws.conditional_formatting.add(f"J{DH + 1}:J{dd_last}",
+                              FormulaRule(formula=[f'ISNUMBER(SEARCH("Low",J{DH + 1}))'],
+                                          fill=PatternFill("solid", fgColor=AMBER)))
+
+# ================================================================== Validation
+step("Validation")
+ws = wb.create_sheet("Validation", 3)
+ws.sheet_view.showGridLines = False
+title(ws, "Validation", "What still needs a human, per agreement. Detail: filter Terms on the Check column (amber rows).")
+vcols = [("Agreement_ID", 15), ("Sub-type", 9), ("Rows", 7), ("Not populated", 10), ("Required not populated", 11),
+         ("Present", 8), ("Not elected", 8), ("Silent", 8), ("Not found", 8), ("Illegible", 8),
+         ("Out of scope", 8), ("Low conf.", 8), ("Rows with issues", 9), ("High flags", 8), ("Verdict", 10)]
+VH = 4
+header(ws, VH, [v[0] for v in vcols], widths=[v[1] for v in vcols], height=36)
+for i in range(MAXAG):
+    r = VH + 1 + i
+    a = f"$A{r}"
+    cnt = lambda crit: f'=IF({a}="","",COUNTIFS(T_Agreement,{a},{crit}))'
+    fx = [f'=IF(Agreements!A{i + 2}="","",Agreements!A{i + 2})',
+          f'=IF({a}="","",Agreements!C{i + 2})',
+          f'=IF({a}="","",COUNTIF(T_Agreement,{a}))',
+          cnt('T_Status,""'),
+          cnt('T_Tier,"R",T_Status,""'),
+          cnt('T_Status,"Present"'), cnt('T_Status,"Not elected"'), cnt('T_Status,"Silent"'),
+          cnt('T_Status,"Not found"'), cnt('T_Status,"Illegible"'), cnt('T_Status,"Out of scope"'),
+          cnt('T_Conf,"Low"'), cnt('T_Check,"?*"'),
+          f'=IF({a}="","",COUNTIFS(RF_Agreement,{a},RF_Severity,"High"))',
+          f'=IF({a}="","",IF(M{r}=0,"Clean","Review"))']
+    for j, v in enumerate(fx, 1):
+        cell = ws.cell(row=r, column=j, value=v)
+        cell.font = f_base
+        cell.border = box
+        if j > 2:
+            cell.alignment = Alignment(horizontal="center")
+ws.conditional_formatting.add(f"O{VH + 1}:O{VH + MAXAG}", FormulaRule(formula=[f'O{VH + 1}="Review"'],
+                                                                      fill=PatternFill("solid", fgColor=AMBER)))
+ws.conditional_formatting.add(f"O{VH + 1}:O{VH + MAXAG}", FormulaRule(formula=[f'O{VH + 1}="Clean"'],
+                                                                      fill=PatternFill("solid", fgColor=GREEN_LIGHT)))
+ws.freeze_panes = f"B{VH + 1}"
+
+# sheet order & tab colours
+order = ["README", "Recap Matrix", "Deep Dive", "Validation", "Agreements", "Terms", "Red Flags", "Dictionary", "Lists"]
+wb._sheets = [wb[n] for n in order]
+for n in ("Recap Matrix", "Deep Dive", "Validation"):
+    wb[n].sheet_properties.tabColor = GREY
+for n in ("Agreements", "Terms", "Red Flags"):
+    wb[n].sheet_properties.tabColor = GREEN
+wb.active = 1
+wb.save(OUT)
+step(f"saved {OUT}")
+'''
+
+SOURCES['tracker_common.py'] = r'''"""Shared helpers: read the field Dictionary and Lists from the tracker workbook.
+
+The workbook is the single source of truth – edit fields in its Dictionary / Lists
+sheets and both scripts follow.
+"""
+import openpyxl
+
+VALUE_KEYS = {          # Dictionary Value_Columns token -> JSON keys
+    "Amount": ["amount", "ccy"],
+    "Ccy": ["ccy"],
+    "Pct": ["pct"],
+    "Period": ["period"],
+    "Number": ["number", "unit"],
+    "Unit": ["unit"],
+    "Date": ["date"],
+    "Choice": ["choice"],
+    "Text": ["text"],
+    "Fallback_Amount": ["fallback_amount"],
+    "Fallback_Trigger": ["fallback_trigger"],
+    "Affected_Party": ["affected_party"],
+}
+ALL_VALUE_KEYS = ["amount", "ccy", "pct", "period", "number", "unit", "date", "choice", "text",
+                  "fallback_amount", "fallback_trigger", "affected_party"]
+EVIDENCE_KEYS = ["confidence", "doc", "clause", "page", "excerpt", "note", "amended_by"]
+
+# JSON key -> Terms column header
+JSON_TO_COL = {
+    "agreement_id": "Agreement_ID", "field_id": "Field_ID", "party": "Party", "seq": "Seq",
+    "status": "Status", "amount": "Amount", "ccy": "Ccy", "pct": "Pct", "period": "Period",
+    "number": "Number", "unit": "Unit", "date": "Date", "choice": "Choice", "text": "Text",
+    "fallback_amount": "Fallback_Amount", "fallback_trigger": "Fallback_Trigger",
+    "affected_party": "Affected_Party", "confidence": "Confidence", "doc": "Doc", "clause": "Clause",
+    "page": "Page", "excerpt": "Excerpt", "note": "Note", "amended_by": "Amended_By",
+}
+# global list for each value key (field-specific list applies to "choice")
+KEY_LIST = {"ccy": "L_Ccy", "period": "L_Period", "unit": "L_Unit", "fallback_trigger": "L_FallbackTrig",
+            "affected_party": "L_Affected", "status": "L_Status", "confidence": "L_Confidence"}
+
+
+def log(msg):
+    print(f"[tracker] {msg}", flush=True)
+
+
+def read_reference(path):
+    """Return (fields list, fields by id, lists dict, subtype codes) from the workbook."""
+    wb = openpyxl.load_workbook(path, read_only=True, data_only=False)
+    ws = wb["Dictionary"]
+    rows = list(ws.iter_rows(values_only=True))
+    hdr = list(rows[0])
+    tier_start = hdr.index("Why_It_Matters") + 1
+    subtypes = [h for h in hdr[tier_start:] if h]
+    fields = []
+    for r in rows[1:]:
+        if not r[0]:
+            continue
+        d = dict(zip(hdr, r))
+        cols = [c.strip() for c in (d["Value_Columns"] or "").split(",") if c.strip()]
+        keys = []
+        for c in cols:
+            for k in VALUE_KEYS[c]:
+                if k not in keys:
+                    keys.append(k)
+        fields.append(dict(
+            id=d["Field_ID"], sec=d["Section"], sec_name=d["Section_Name"], name=d["Field"],
+            scope=d["Scope"], keys=keys, list=d["List"] or "", repeatable=(d["Repeatable"] == "Yes"),
+            look=d["Look_In_ISDA"] or "", look_fbf=d["Look_In_FBF"] or "", guide=d["Guidance"] or "",
+            tiers={s: d[s] for s in subtypes}))
+    ws = wb["Lists"]
+    lists = {}
+    data = list(ws.iter_rows(values_only=True))
+    for j, nm in enumerate(data[0]):
+        if nm and str(nm).startswith("L_"):
+            lists[nm] = [row[j] for row in data[1:] if j < len(row) and row[j] not in (None, "")]
+    wb.close()
+    return fields, {f["id"]: f for f in fields}, lists, subtypes
+
+
+def parties_for(f):
+    return ["Both"] if f["scope"] == "Both" else ["Bank", "Cpty"]
+'''
+
+SOURCES['load_terms.py'] = r'''"""Validate an extraction output and load it into the tracker workbook.
+
+Usage:
+  python load_terms.py --workbook ISDA_CSA_Master_Tracker.xlsx  output.json [output_part2.json ...]
+                       [--dry-run] [--apply-safe-fixes] [--out new_file.xlsx]
+
+Inputs: .json (or .txt / .md containing the JSON code block), or an .xlsx written by the
+work app with sheets 'agreement', 'terms', 'red_flags' (headers = JSON keys).
+
+What it does
+  1. Reads the field Dictionary and Lists from the workbook (single source of truth).
+  2. Checks every row: field / party / status / value format / list values / evidence.
+  3. Writes a review CSV (one line per issue, with a suggestion where one exists).
+  4. Unless --dry-run: replaces this agreement's rows in Agreements / Terms and its
+     extraction-sourced Red Flags, then saves (backup of the original first, unless --out).
+
+It never changes an extracted value on its own. --apply-safe-fixes applies only formatting
+conversions with one possible reading ('250,000' -> 250000, '25%' -> 0.25, 'new york' -> 'New York',
+'2025-12-19' text -> date); every applied fix is listed in the review CSV.
+"""
+import argparse
+import copy
+import csv
+import datetime as dt
+import difflib
+import json
+import os
+import re
+import shutil
+import sys
+
+import openpyxl
+from openpyxl.formula.translate import Translator
+
+from tracker_common import (read_reference, parties_for, log, ALL_VALUE_KEYS, EVIDENCE_KEYS,
+                            JSON_TO_COL, KEY_LIST)
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--workbook", required=True)
+ap.add_argument("inputs", nargs="+")
+ap.add_argument("--dry-run", action="store_true")
+ap.add_argument("--apply-safe-fixes", action="store_true")
+ap.add_argument("--out")
+a = ap.parse_args()
+
+# Synonyms only produce suggestions; they are never applied automatically.
+SYNONYMS = {
+    "ny": "New York", "nyc": "New York", "new york city": "New York", "new york law": "New York",
+    "state of new york": "New York", "england": "English", "english law": "English",
+    "england and wales": "English", "uk": "English", "french law": "French",
+    "us$": "USD", "$": "USD", "usd$": "USD", "€": "EUR", "£": "GBP",
+    "lbd": "LBD", "local business days": "LBD", "business day": "Business days",
+    "calendar day": "Calendar days", "days": "Calendar days",
+    "2002 isda": "ISDA 2002", "isda 2002 master agreement": "ISDA 2002",
+    "1992 isda": "ISDA 1992 Multicurrency", "y": "Yes", "n": "No", "true": "Yes", "false": "No",
+    "cayman": "Cayman Islands", "the cayman islands": "Cayman Islands",
+    "not applicable": "Not elected", "n/a": "Not elected", "none": "Not elected",
+}
+MULT = {"k": 1e3, "m": 1e6, "mm": 1e6, "mn": 1e6, "bn": 1e9, "b": 1e9}
+
+issues = []          # dicts for the review CSV
+fixes = 0
+
+
+def issue(level, f_id, party, seq, column, value, msg, suggestion=""):
+    issues.append(dict(level=level, field_id=f_id, party=party, seq=seq, column=column,
+                       value="" if value is None else str(value)[:200], message=msg,
+                       suggestion="" if suggestion in (None, "") else str(suggestion)))
+
+
+# ------------------------------------------------------------------ input parsing
+def extract_json(txt):
+    m = re.search(r"```(?:json)?\s*(\{.*\})\s*```", txt, re.S)
+    body = m.group(1) if m else txt[txt.find("{"): txt.rfind("}") + 1]
+    return json.loads(body)
+
+
+def read_xlsx_input(path):
+    wb = openpyxl.load_workbook(path, data_only=True)
+
+    def sheet_rows(nm):
+        if nm not in wb.sheetnames:
+            return []
+        rows = list(wb[nm].iter_rows(values_only=True))
+        if not rows:
+            return []
+        hdr = [str(h).strip().lower() if h is not None else "" for h in rows[0]]
+        return [dict(zip(hdr, r)) for r in rows[1:] if any(v not in (None, "") for v in r)]
+
+    ag = sheet_rows("agreement")
+    return {"agreement": ag[0] if ag else {}, "terms": sheet_rows("terms"), "red_flags": sheet_rows("red_flags")}
+
+
+def read_input(path):
+    if path.lower().endswith((".xlsx", ".xlsm")):
+        return read_xlsx_input(path), "xlsx"
+    with open(path, encoding="utf-8") as fh:
+        return extract_json(fh.read()), "json"
+
+
+log(f"reading Dictionary / Lists from {a.workbook}")
+fields, FBY, lists, subtypes = read_reference(a.workbook)
+order = {f["id"]: i for i, f in enumerate(fields)}
+log(f"{len(fields)} fields, {len(lists)} lists")
+
+agreement, terms, flags, self_checks, seg_checks, kinds = {}, [], [], [], [], set()
+for p in a.inputs:
+    log(f"reading {p}")
+    data, kind = read_input(p)
+    kinds.add(kind)
+    for k, v in (data.get("agreement") or {}).items():
+        if v not in (None, "", []) and k not in agreement:
+            agreement[k] = v
+    terms += [t for t in data.get("terms") or [] if isinstance(t, dict)]
+    flags += [r for r in data.get("red_flags") or [] if isinstance(r, dict) and any(r.get(k) for k in ("issue", "field_id"))]
+    if data.get("self_check"):
+        self_checks.append(data["self_check"])
+    if data.get("segment_check"):
+        seg_checks.append(data["segment_check"])
+log(f"{len(terms)} term rows, {len(flags)} red flags from {len(a.inputs)} file(s)")
+
+AID = agreement.get("agreement_id")
+ST = agreement.get("sub_type")
+if not AID:
+    sys.exit("agreement.agreement_id missing – cannot continue")
+if ST not in subtypes:
+    sys.exit(f"agreement.sub_type '{ST}' not in {subtypes}")
+
+
+# ------------------------------------------------------------------ value helpers
+def parse_amount(v):
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return v, None
+    s = str(v).strip().lower()
+    s = re.sub(r"\b(usd|eur|gbp|jpy|chf|cad|aud|hkd|sgd)\b|[$€£]", "", s).strip()
+    m = re.fullmatch(r"([\d][\d,\s']*\.?\d*)\s*(k|m|mm|mn|bn|b|million|billion)?", s)
+    if not m:
+        return None, None
+    num = float(re.sub(r"[,\s']", "", m.group(1)))
+    suf = m.group(2)
+    if suf in ("million",):
+        suf = "m"
+    if suf in ("billion",):
+        suf = "bn"
+    if suf:
+        num *= MULT[suf]
+        return (int(num) if num.is_integer() else num), "suffix"
+    return (int(num) if num.is_integer() else num), "plain"
+
+
+def parse_pct(v):
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return v, None
+    s = str(v).strip()
+    m = re.fullmatch(r"-?\s*(\d+(?:\.\d+)?)\s*%", s)
+    if m:
+        return float(m.group(1)) / 100, "pctsign"
+    try:
+        return float(s), "plain"
+    except ValueError:
+        return None, None
+
+
+def parse_date(v):
+    if isinstance(v, (dt.date, dt.datetime)):
+        return v if isinstance(v, dt.date) else v.date(), None
+    s = str(v).strip()
+    try:
+        return dt.date.fromisoformat(s[:10]), "iso"
+    except ValueError:
+        pass
+    for fmt in ("%d-%b-%Y", "%d %B %Y", "%d %b %Y", "%B %d, %Y", "%b %d, %Y", "%d/%m/%Y"):
+        try:
+            return dt.datetime.strptime(s, fmt).date(), "other"
+        except ValueError:
+            continue
+    return None, None
+
+
+def check_list(val, allowed, key, row_id):
+    """Return the value to store (possibly safe-fixed) and log issues."""
+    global fixes
+    f_id, party, seq = row_id
+    if val in (None, "") or val in allowed:
+        return val
+    s = str(val).strip()
+    ci = next((x for x in allowed if x.lower() == s.lower()), None)
+    if ci:
+        if a.apply_safe_fixes:
+            fixes += 1
+            issue("FIXED", f_id, party, seq, key, val, "case / spacing normalised", ci)
+            return ci
+        issue("WARN", f_id, party, seq, key, val, "off list (case / spacing)", ci)
+        return val
+    sug = SYNONYMS.get(s.lower())
+    if sug not in allowed:
+        close = difflib.get_close_matches(s, allowed, n=1, cutoff=0.6)
+        sug = close[0] if close else ""
+    issue("WARN", f_id, party, seq, key, val, "value not on allowed list", sug)
+    return val
+
+
+# ------------------------------------------------------------------ validate rows
+log("validating rows")
+clean, seen = [], set()
+LIST_ALLOWED = {k: lists.get(v, []) for k, v in KEY_LIST.items()}
+for t in terms:
+    t = {str(k).strip().lower(): v for k, v in t.items() if not str(k).startswith("_")}
+    f_id, party = t.get("field_id"), t.get("party")
+    try:
+        seq = int(t.get("seq") or 1)
+    except (TypeError, ValueError):
+        seq = 1
+    rid = (f_id, party, seq)
+    f = FBY.get(f_id)
+    if not f:
+        issue("ERROR", f_id, party, seq, "field_id", f_id, "unknown field_id – row not loaded",
+              (difflib.get_close_matches(str(f_id), list(FBY), n=1) or [""])[0])
+        continue
+    if party not in parties_for(f):
+        issue("ERROR", f_id, party, seq, "party", party,
+              f"party must be {'/'.join(parties_for(f))} for this field – row not loaded")
+        continue
+    if seq > 1 and not f["repeatable"]:
+        issue("ERROR", f_id, party, seq, "seq", seq, "seq > 1 on a non-repeatable field – row not loaded")
+        continue
+    if rid in seen:
+        issue("ERROR", f_id, party, seq, "", "", "duplicate row – later copy not loaded")
+        continue
+    seen.add(rid)
+    row = {"field_id": f_id, "party": party, "seq": seq}
+    status = t.get("status")
+    row["status"] = check_list(status, LIST_ALLOWED["status"], "status", rid) if status else None
+
+    for k in ALL_VALUE_KEYS:
+        v = t.get(k)
+        if v in (None, "", []):
+            continue
+        if k not in f["keys"]:
+            issue("WARN", f_id, party, seq, k, v, "value in a column this field does not use (kept)")
+        if k in ("amount", "fallback_amount"):
+            num, how = parse_amount(v)
+            if how is None and num is not None:
+                v = num
+            elif num is None:
+                issue("WARN", f_id, party, seq, k, v, "amount is not a number")
+            elif how == "plain" and a.apply_safe_fixes:
+                fixes += 1
+                issue("FIXED", f_id, party, seq, k, v, "text amount converted to number", num)
+                v = num
+            else:
+                issue("WARN", f_id, party, seq, k, v, "amount written as text", num)
+        elif k == "pct":
+            num, how = parse_pct(v)
+            if num is None:
+                issue("WARN", f_id, party, seq, k, v, "pct is not a number")
+            else:
+                if how in ("pctsign", "plain") and a.apply_safe_fixes:
+                    fixes += 1
+                    issue("FIXED", f_id, party, seq, k, v, "text pct converted", num)
+                    v = num
+                elif how:
+                    issue("WARN", f_id, party, seq, k, v, "pct written as text", num)
+                if isinstance(v, (int, float)) and abs(v) > 1:
+                    issue("WARN", f_id, party, seq, k, v, "pct above 1 – decimals expected (0.25 = 25%)", v / 100)
+        elif k == "number":
+            if not isinstance(v, (int, float)):
+                m = re.match(r"\s*(\d+(?:\.\d+)?)", str(v))
+                sug = float(m.group(1)) if m else ""
+                if sug != "" and str(v).strip() == m.group(1) and a.apply_safe_fixes:
+                    fixes += 1
+                    issue("FIXED", f_id, party, seq, k, v, "text number converted", sug)
+                    v = int(sug) if float(sug).is_integer() else sug
+                else:
+                    issue("WARN", f_id, party, seq, k, v, "number is not numeric (put the unit in 'unit')", sug)
+        elif k == "date":
+            d, how = parse_date(v)
+            if d is None:
+                issue("WARN", f_id, party, seq, k, v, "date not readable (YYYY-MM-DD expected)")
+            elif how == "iso" or (how and a.apply_safe_fixes):
+                v = d
+                if how == "other":
+                    fixes += 1
+                    issue("FIXED", f_id, party, seq, k, d, "date format converted", d.isoformat())
+            elif how:
+                issue("WARN", f_id, party, seq, k, v, "date not in YYYY-MM-DD", d.isoformat())
+        elif k == "choice":
+            allowed = lists.get(f["list"], [])
+            if not allowed:
+                issue("WARN", f_id, party, seq, k, v, "field has no choice list – use text (kept)")
+            else:
+                v = check_list(v, allowed, k, rid)
+        elif k in LIST_ALLOWED:
+            v = check_list(v, LIST_ALLOWED[k], k, rid)
+        elif k == "text" and len(str(v).split()) > 60:
+            issue("WARN", f_id, party, seq, k, v, "text longer than 60 words – move commentary to note")
+        row[k] = v
+    for k in EVIDENCE_KEYS:
+        v = t.get(k)
+        if v in (None, ""):
+            continue
+        if k == "confidence":
+            v = check_list(v, LIST_ALLOWED["confidence"], k, rid)
+        if k == "excerpt" and len(str(v).split()) > 40:
+            issue("WARN", f_id, party, seq, k, v, "excerpt longer than 40 words")
+        row[k] = v
+    # content checks
+    blob = " ".join(str(row.get(k, "")) for k in ("text", "note", "excerpt"))
+    if re.search(r"[\w.+-]+@[\w-]+\.[\w.]+", blob):
+        issue("WARN", f_id, party, seq, "text/note/excerpt", "", "contains an email address – remove")
+    if re.search(r"\b\d{8,}\b", blob.replace(",", "").replace(" ", "")) and not row.get("amount"):
+        issue("WARN", f_id, party, seq, "text/note/excerpt", "", "long digit run – check it is not an account number")
+    st = row.get("status")
+    if not st:
+        issue("REVIEW", f_id, party, seq, "status", "", "status missing")
+    elif st == "Present" and not any(row.get(k) not in (None, "") for k in ALL_VALUE_KEYS if k != "affected_party"):
+        issue("REVIEW", f_id, party, seq, "", "", "Present but no value")
+    if st in ("Present", "Not elected", "Illegible") and not (row.get("doc") or row.get("clause")):
+        issue("REVIEW", f_id, party, seq, "doc/clause", "", "no source reference")
+    if st in ("Not found", "Illegible"):
+        issue("REVIEW", f_id, party, seq, "status", st, "needs human check in the documents")
+    if row.get("confidence") == "Low":
+        issue("REVIEW", f_id, party, seq, "confidence", "Low", (row.get("note") or "low confidence")[:150])
+    if st == "Out of scope" and f["tiers"].get(ST) == "R":
+        issue("REVIEW", f_id, party, seq, "status", st, f"targeted field for {ST} marked Out of scope")
+    if st == "Present" and any(k in f["keys"] for k in ("amount", "pct", "number")) \
+            and any(row.get(k) not in (None, "") for k in ("amount", "pct", "number")) \
+            and not row.get("excerpt"):
+        issue("INFO", f_id, party, seq, "excerpt", "", "numeric value without excerpt")
+    clean.append(row)
+
+# completeness: every field/party must exist once (seq 1)
+log("checking completeness")
+have = {(r["field_id"], r["party"], r["seq"]) for r in clean}
+added_blank = added_oos = 0
+for f in fields:
+    for p in parties_for(f):
+        if (f["id"], p, 1) in have:
+            continue
+        if f["tiers"].get(ST) == "R":
+            clean.append({"field_id": f["id"], "party": p, "seq": 1, "status": None})
+            issue("REVIEW", f["id"], p, 1, "", "", "targeted field missing from output (blank row added)")
+            added_blank += 1
+        else:
+            clean.append({"field_id": f["id"], "party": p, "seq": 1, "status": "Out of scope"})
+            added_oos += 1
+clean.sort(key=lambda r: (order[r["field_id"]], {"Both": 0, "Bank": 1, "Cpty": 2}[r["party"]], r["seq"]))
+log(f"{len(clean)} rows to load ({added_blank} blank targeted rows added, {added_oos} Out of scope rows added)")
+
+# red flags
+log("validating red flags")
+good_flags = []
+for fl in flags:
+    fl = {str(k).strip().lower(): v for k, v in fl.items()}
+    if fl.get("field_id") not in FBY:
+        issue("WARN", fl.get("field_id"), "", "", "red_flags.field_id", fl.get("field_id"), "unknown field_id on red flag (kept)")
+    fl["severity"] = check_list(fl.get("severity"), lists.get("L_Severity", []), "red_flags.severity",
+                                (fl.get("field_id"), "", ""))
+    fl["favoured"] = check_list(fl.get("favoured"), lists.get("L_Favoured", []), "red_flags.favoured",
+                                (fl.get("field_id"), "", ""))
+    good_flags.append(fl)
+
+# ------------------------------------------------------------------ report
+stamp = dt.datetime.now().strftime("%Y%m%d-%H%M")
+rep = os.path.join(os.path.dirname(os.path.abspath(a.workbook)), f"review_{AID}_{stamp}.csv")
+with open(rep, "w", newline="", encoding="utf-8-sig") as fh:
+    w = csv.DictWriter(fh, fieldnames=["level", "field_id", "field", "party", "seq", "column", "value",
+                                       "message", "suggestion"])
+    w.writeheader()
+    lvl_order = {"ERROR": 0, "WARN": 1, "REVIEW": 2, "FIXED": 3, "INFO": 4}
+    for i in sorted(issues, key=lambda x: (lvl_order[x["level"]], order.get(x["field_id"], 999))):
+        w.writerow({**i, "field": FBY[i["field_id"]]["name"] if i["field_id"] in FBY else ""})
+counts = {}
+for i in issues:
+    counts[i["level"]] = counts.get(i["level"], 0) + 1
+log("issues: " + ", ".join(f"{k} {counts.get(k, 0)}" for k in ("ERROR", "WARN", "REVIEW", "FIXED", "INFO")))
+st_counts = {}
+for r in clean:
+    st_counts[r.get("status") or "(blank)"] = st_counts.get(r.get("status") or "(blank)", 0) + 1
+log("status mix: " + ", ".join(f"{k} {v}" for k, v in sorted(st_counts.items())))
+for s in seg_checks:
+    log(f"SEGMENT CHECK from extraction: {s}")
+for sc in self_checks:
+    log(f"self-check from extraction: {json.dumps(sc, ensure_ascii=False)[:400]}")
+log(f"review file: {rep}")
+
+if a.dry_run:
+    log("dry run – workbook not changed")
+    sys.exit(0)
+
+# ------------------------------------------------------------------ load
+log("opening workbook for update")
+wb = openpyxl.load_workbook(a.workbook)
+
+
+def headers(ws):
+    return [c.value for c in ws[1]]
+
+
+def formula_template(ws, hdr):
+    """Formulas of row 2 for each formula column (translated per row later)."""
+    out = {}
+    for j, h in enumerate(hdr, 1):
+        v = ws.cell(row=2, column=j).value
+        if isinstance(v, str) and v.startswith("="):
+            out[j] = v
+    return out
+
+
+def styles_row2(ws, ncol):
+    return {j: (ws.cell(row=2, column=j).number_format, copy.copy(ws.cell(row=2, column=j).font),
+                copy.copy(ws.cell(row=2, column=j).alignment)) for j in range(1, ncol + 1)}
+
+
+def put(ws, r, j, v, sty):
+    c = ws.cell(row=r, column=j, value=v)
+    c.number_format, c.font, c.alignment = sty[j]
+
+
+def last_data_row(ws, key_col):
+    r = ws.max_row
+    while r > 1 and ws.cell(row=r, column=key_col).value in (None, ""):
+        r -= 1
+    return r
+
+
+# --- Agreements
+ws = wb["Agreements"]
+hdr = headers(ws)
+H = {h: i + 1 for i, h in enumerate(hdr)}
+ftpl = formula_template(ws, hdr)
+sty = styles_row2(ws, len(hdr))
+target = None
+lastA = last_data_row(ws, H["Agreement_ID"])
+for r in range(2, lastA + 1):
+    if ws.cell(row=r, column=H["Agreement_ID"]).value == AID:
+        target = r
+        break
+if target is None:
+    target = 2 if lastA < 2 else lastA + 1
+    if target > 2 or ws.cell(row=2, column=H["Agreement_ID"]).value:
+        target = max(target, 2)
+amap = {
+    "Agreement_ID": AID, "Counterparty": agreement.get("counterparty"), "Sub_Type": ST,
+    "Bank_Label": agreement.get("bank_label"),
+    "Agreement_Date": parse_date(agreement["agreement_date"])[0] if agreement.get("agreement_date") else None,
+    "Latest_Amendment": parse_date(agreement["latest_amendment"])[0] if agreement.get("latest_amendment") else None,
+    "Documents": "; ".join(agreement["documents"]) if isinstance(agreement.get("documents"), list) else agreement.get("documents"),
+    "Source_Quality": agreement.get("source_quality"),
+    "Populated_By": "Extraction (" + "/".join(sorted(kinds)) + ")", "Populated_On": dt.date.today(),
+}
+for k, v in amap.items():
+    if k in H:
+        put(ws, target, H[k], v, sty)
+for j, fx in ftpl.items():
+    ws.cell(row=target, column=j, value=Translator(fx, origin=f"{openpyxl.utils.get_column_letter(j)}2")
+            .translate_formula(f"{openpyxl.utils.get_column_letter(j)}{target}"))
+tab = ws.tables["tblAgreements"]
+newlast = max(last_data_row(ws, H["Agreement_ID"]), 2)
+tab.ref = f"A1:{openpyxl.utils.get_column_letter(len(hdr))}{newlast}"
+log(f"Agreements: {AID} written to row {target}")
+
+# --- Terms
+ws = wb["Terms"]
+hdr = headers(ws)
+H = {h: i + 1 for i, h in enumerate(hdr)}
+ftpl = formula_template(ws, hdr)
+if not ftpl:
+    sys.exit("Terms row 2 has no formulas – restore them from the template before loading")
+sty = styles_row2(ws, len(hdr))
+input_cols = [h for h in hdr if h and (H[h] not in ftpl)]
+lastT = last_data_row(ws, H["Agreement_ID"])
+keep = []
+for r in range(2, lastT + 1):
+    agid = ws.cell(row=r, column=H["Agreement_ID"]).value
+    if agid in (None, "", AID):
+        continue
+    keep.append({h: ws.cell(row=r, column=H[h]).value for h in input_cols})
+log(f"Terms: keeping {len(keep)} rows of other agreements, loading {len(clean)} rows for {AID}")
+new = []
+for rr in clean:
+    f = FBY[rr["field_id"]]
+    row = {"Agreement_ID": AID, "Section": f["sec"], "Field": f["name"]}
+    for k, v in rr.items():
+        if k in JSON_TO_COL:
+            row[JSON_TO_COL[k]] = v
+    new.append(row)
+allrows = keep + new
+for r in range(2, max(lastT, 2) + 1):          # clear old block
+    for j in range(1, len(hdr) + 1):
+        ws.cell(row=r, column=j).value = None
+for i, row in enumerate(allrows):
+    r = i + 2
+    for h in input_cols:
+        put(ws, r, H[h], row.get(h), sty)
+    for j, fx in ftpl.items():
+        col = openpyxl.utils.get_column_letter(j)
+        put(ws, r, j, Translator(fx, origin=f"{col}2").translate_formula(f"{col}{r}"), sty)
+    if i and i % 200 == 0:
+        log(f"Terms: {i} rows written")
+ws.tables["tblTerms"].ref = f"A1:{openpyxl.utils.get_column_letter(len(hdr))}{max(len(allrows) + 1, 2)}"
+log(f"Terms: {len(allrows)} rows in total")
+
+# --- Red Flags
+ws = wb["Red Flags"]
+hdr = headers(ws)
+H = {h: i + 1 for i, h in enumerate(hdr)}
+ftpl = formula_template(ws, hdr)
+sty = styles_row2(ws, len(hdr))
+lastR = last_data_row(ws, H["Agreement_ID"])
+rf_inputs = [h for h in hdr if H[h] not in ftpl]
+keepF = []
+for r in range(2, lastR + 1):
+    vals = {h: ws.cell(row=r, column=H[h]).value for h in rf_inputs}
+    if not vals.get("Agreement_ID"):
+        continue
+    if vals.get("Agreement_ID") == AID and vals.get("Source") == "Extraction":
+        continue
+    keepF.append(vals)
+nums = [int(m.group(1)) for v in keepF if v.get("Flag_ID") and (m := re.match(r"RF(\d+)", str(v["Flag_ID"])))]
+nxt = max(nums, default=0) + 1
+for fl in good_flags:
+    keepF.append({"Flag_ID": f"RF{nxt:03d}", "Agreement_ID": AID, "Field_ID": fl.get("field_id"),
+                  "Clause": fl.get("clause"), "Issue": fl.get("issue"), "Impact": fl.get("impact"),
+                  "Favoured": fl.get("favoured"), "Severity": fl.get("severity"), "Action": fl.get("action"),
+                  "Flag_Status": "Open", "Raised_On": dt.date.today(), "Owner": None, "Source": "Extraction"})
+    nxt += 1
+for r in range(2, max(lastR, 2) + 1):
+    for j in range(1, len(hdr) + 1):
+        ws.cell(row=r, column=j).value = None
+for i, vals in enumerate(keepF):
+    r = i + 2
+    for h in rf_inputs:
+        put(ws, r, H[h], vals.get(h), sty)
+    for j, fx in ftpl.items():
+        col = openpyxl.utils.get_column_letter(j)
+        put(ws, r, j, Translator(fx, origin=f"{col}2").translate_formula(f"{col}{r}"), sty)
+if not keepF:   # keep the formula row alive in an empty sheet
+    for j, fx in ftpl.items():
+        ws.cell(row=2, column=j, value=fx)
+ws.tables["tblRedFlags"].ref = f"A1:{openpyxl.utils.get_column_letter(len(hdr))}{max(len(keepF) + 1, 2)}"
+log(f"Red Flags: {len(good_flags)} extraction flags loaded for {AID}, {len(keepF)} in total")
+
+wb.calculation.fullCalcOnLoad = True
+if a.out:
+    dest = a.out
+else:
+    bak = a.workbook.replace(".xlsx", f".bak-{stamp}.xlsx")
+    shutil.copy2(a.workbook, bak)
+    log(f"backup: {bak}")
+    dest = a.workbook
+wb.save(dest)
+log(f"saved {dest} – open in Excel (formulas recalculate on open), then check the Validation sheet")
+'''
+
+
+def _agreement_id(path):
+    txt = open(path, encoding="utf-8").read()
+    m = re.search(r"```(?:json)?\s*(\{.*\})\s*```", txt, re.S)
+    body = m.group(1) if m else txt[txt.find("{"): txt.rfind("}") + 1]
+    return (json.loads(body).get("agreement") or {}).get("agreement_id")
+
+
+def main():
+    args = sys.argv[1:]
+    flags = [a for a in args if a.startswith("--")]
+    files = [a for a in args if not a.startswith("--")]
+    if not files:
+        sys.exit("give at least one JSON file")
+    tmp = tempfile.mkdtemp(prefix="tracker_")
+    for name, src in SOURCES.items():
+        with open(os.path.join(tmp, name), "w", encoding="utf-8") as fh:
+            fh.write(src)
+    sys.path.insert(0, tmp)
+    out = os.path.abspath("ISDA_CSA_Master_Tracker.xlsx")
+
+    groups = {}
+    for f in files:
+        try:
+            aid = _agreement_id(f)
+        except Exception as e:  # noqa: BLE001
+            print(f"[run] cannot read {f}: {e} - skipped", flush=True)
+            continue
+        groups.setdefault(aid, []).append(f)
+    print(f"[run] {len(files)} file(s), {len(groups)} agreement(s): {', '.join(str(g) for g in groups)}", flush=True)
+
+    sys.argv = ["build_workbook.py", out, "--empty"]
+    runpy.run_path(os.path.join(tmp, "build_workbook.py"), run_name="__main__")
+
+    for aid, fs in groups.items():
+        print(f"[run] ---- loading {aid} from {', '.join(fs)}", flush=True)
+        sys.argv = ["load_terms.py", "--workbook", out, *fs, "--out", out, *flags]
+        try:
+            runpy.run_path(os.path.join(tmp, "load_terms.py"), run_name="__main__")
+        except SystemExit as e:
+            if e.code not in (None, 0):
+                print(f"[run] {aid}: stopped - {e.code}", flush=True)
+    print(f"[run] done - workbook: {out}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
