@@ -1,0 +1,79 @@
+"""Shared helpers: read the field Dictionary and Lists from the tracker workbook.
+
+The workbook is the single source of truth – edit fields in its Dictionary / Lists
+sheets and both scripts follow.
+"""
+import openpyxl
+
+VALUE_KEYS = {          # Dictionary Value_Columns token -> JSON keys
+    "Amount": ["amount", "ccy"],
+    "Ccy": ["ccy"],
+    "Pct": ["pct"],
+    "Period": ["period"],
+    "Number": ["number", "unit"],
+    "Unit": ["unit"],
+    "Date": ["date"],
+    "Choice": ["choice"],
+    "Text": ["text"],
+    "Fallback_Amount": ["fallback_amount"],
+    "Fallback_Trigger": ["fallback_trigger"],
+    "Affected_Party": ["affected_party"],
+}
+ALL_VALUE_KEYS = ["amount", "ccy", "pct", "period", "number", "unit", "date", "choice", "text",
+                  "fallback_amount", "fallback_trigger", "affected_party"]
+EVIDENCE_KEYS = ["confidence", "doc", "clause", "page", "excerpt", "note", "amended_by"]
+
+# JSON key -> Terms column header
+JSON_TO_COL = {
+    "agreement_id": "Agreement_ID", "field_id": "Field_ID", "party": "Party", "seq": "Seq",
+    "status": "Status", "amount": "Amount", "ccy": "Ccy", "pct": "Pct", "period": "Period",
+    "number": "Number", "unit": "Unit", "date": "Date", "choice": "Choice", "text": "Text",
+    "fallback_amount": "Fallback_Amount", "fallback_trigger": "Fallback_Trigger",
+    "affected_party": "Affected_Party", "confidence": "Confidence", "doc": "Doc", "clause": "Clause",
+    "page": "Page", "excerpt": "Excerpt", "note": "Note", "amended_by": "Amended_By",
+}
+# global list for each value key (field-specific list applies to "choice")
+KEY_LIST = {"ccy": "L_Ccy", "period": "L_Period", "unit": "L_Unit", "fallback_trigger": "L_FallbackTrig",
+            "affected_party": "L_Affected", "status": "L_Status", "confidence": "L_Confidence"}
+
+
+def log(msg):
+    print(f"[tracker] {msg}", flush=True)
+
+
+def read_reference(path):
+    """Return (fields list, fields by id, lists dict, subtype codes) from the workbook."""
+    wb = openpyxl.load_workbook(path, read_only=True, data_only=False)
+    ws = wb["Dictionary"]
+    rows = list(ws.iter_rows(values_only=True))
+    hdr = list(rows[0])
+    tier_start = hdr.index("Why_It_Matters") + 1
+    subtypes = [h for h in hdr[tier_start:] if h]
+    fields = []
+    for r in rows[1:]:
+        if not r[0]:
+            continue
+        d = dict(zip(hdr, r))
+        cols = [c.strip() for c in (d["Value_Columns"] or "").split(",") if c.strip()]
+        keys = []
+        for c in cols:
+            for k in VALUE_KEYS[c]:
+                if k not in keys:
+                    keys.append(k)
+        fields.append(dict(
+            id=d["Field_ID"], sec=d["Section"], sec_name=d["Section_Name"], name=d["Field"],
+            scope=d["Scope"], keys=keys, list=d["List"] or "", repeatable=(d["Repeatable"] == "Yes"),
+            look=d["Look_In_ISDA"] or "", look_fbf=d["Look_In_FBF"] or "", guide=d["Guidance"] or "",
+            tiers={s: d[s] for s in subtypes}))
+    ws = wb["Lists"]
+    lists = {}
+    data = list(ws.iter_rows(values_only=True))
+    for j, nm in enumerate(data[0]):
+        if nm and str(nm).startswith("L_"):
+            lists[nm] = [row[j] for row in data[1:] if j < len(row) and row[j] not in (None, "")]
+    wb.close()
+    return fields, {f["id"]: f for f in fields}, lists, subtypes
+
+
+def parties_for(f):
+    return ["Both"] if f["scope"] == "Both" else ["Bank", "Cpty"]
