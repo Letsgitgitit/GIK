@@ -1,0 +1,30 @@
+# Route B – have the work app write the .xlsx itself
+
+Use this in the same chat, right after the app has returned the filled JSON (route A output).
+Paste the text below as your next message.
+
+---
+
+Convert the JSON you just returned into an Excel workbook (.xlsx) that I can download. Exact layout:
+
+- Sheet `agreement`: row 1 = these headers, row 2 = the values:
+  agreement_id, sub_type, counterparty, bank_label, agreement_date, latest_amendment, documents, source_quality
+  (documents: one cell, items separated by "; ")
+- Sheet `terms`: row 1 = these headers, one row per JSON term row, same order:
+  field_id, party, seq, status, amount, ccy, pct, period, number, unit, date, choice, text, fallback_amount, fallback_trigger, affected_party, confidence, doc, clause, page, excerpt, note, amended_by
+- Sheet `red_flags`: row 1 = these headers, one row per red flag:
+  field_id, clause, issue, impact, favoured, severity, action
+
+Rules:
+- Copy values exactly as in the JSON: do not reword, re-round or reformat anything.
+- amount, fallback_amount, pct, number: real numbers (not text). date / agreement_date / latest_amendment: real Excel dates.
+- Empty JSON values = empty cells (not "null", not "N/A").
+- No extra sheets, no extra columns, no merged cells, no formatting beyond a bold header row.
+
+---
+
+Then load it exactly like a JSON file:
+
+    python load_terms.py --workbook <tracker>.xlsx  <downloaded>.xlsx --dry-run
+
+The validator treats both routes the same, so the two review CSVs are directly comparable.
