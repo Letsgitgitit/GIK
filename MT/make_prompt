@@ -1,0 +1,140 @@
+"""Generate a paste-ready extraction prompt (rules + JSON skeleton) for one agreement.
+
+Usage:
+  python make_prompt.py --template ISDA_CSA_Master_Tracker.xlsx --id XYZ-ISDA-2024 --subtype HF
+                        [--part all|1|2] [--out prompt_XYZ.txt]
+
+  --part 1 = sections A-D (identity, EoDs, ATEs, close-out)
+  --part 2 = sections E-H (CSA, secured, information, regulatory)
+  Use parts when the work app cuts off long answers; load both JSON files together.
+"""
+import argparse
+import json
+import os
+
+from tracker_common import read_reference, parties_for, log, EVIDENCE_KEYS, KEY_LIST
+
+PARTS = {"all": set("ABCDEFGH"), "1": set("ABCD"), "2": set("EFGH")}
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--template", required=True)
+ap.add_argument("--id", required=True, help="Agreement_ID, e.g. abc-ISDA-2024")
+ap.add_argument("--subtype", required=True)
+ap.add_argument("--part", default="all", choices=PARTS)
+ap.add_argument("--rules", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "EXTRACTION_RULES.md"))
+ap.add_argument("--out")
+a = ap.parse_args()
+
+log(f"reading Dictionary / Lists from {a.template}")
+fields, _, lists, subtypes = read_reference(a.template)
+if a.subtype not in subtypes:
+    raise SystemExit(f"sub-type must be one of {subtypes}")
+log(f"{len(fields)} fields, {len(lists)} lists")
+
+secs = PARTS[a.part]
+req, opt = [], []
+for f in fields:
+    if f["sec"] not in secs:
+        continue
+    (req if f["tiers"].get(a.subtype) == "R" else opt).append(f)
+log(f"sub-type {a.subtype}, part {a.part}: {len(req)} targeted fields, {len(opt)} not targeted")
+
+
+def row_for(f, party, seq=1, spec=True):
+    r = {}
+    if spec:
+        s = {"field": f["name"], "scope": f["scope"]}
+        if f["list"]:
+            s["choice_allowed"] = lists.get(f["list"], [])
+        s["look_in"] = f["look"]
+        if f["look_fbf"]:
+            s["look_in_fbf"] = f["look_fbf"]
+        if f["guide"]:
+            s["guidance"] = f["guide"]
+        if f["repeatable"]:
+            s["repeatable"] = "add rows seq 2, 3… for further items"
+        r["_spec"] = s
+    r.update({"field_id": f["id"], "party": party, "seq": seq, "status": None})
+    for k in f["keys"]:
+        r[k] = None
+    for k in EVIDENCE_KEYS:
+        r[k] = None
+    return r
+
+
+terms = [row_for(f, p) for f in req for p in parties_for(f)]
+skeleton = {
+    "agreement": {
+        "agreement_id": a.id, "sub_type": a.subtype, "counterparty": None,
+        "bank_label": None, "agreement_date": None, "latest_amendment": None,
+        "documents": [], "source_quality": None,
+    },
+    "segment_check": None,
+    "terms": terms,
+    "red_flags": [{"field_id": None, "clause": None, "issue": None, "impact": None,
+                   "favoured": None, "severity": None, "action": None}],
+    "self_check": {"not_found": [], "illegible": [], "low_confidence": [], "unreadable_pages": []},
+}
+
+def compact(obj):
+    # one term per line keeps the skeleton readable and short
+    head = {k: v for k, v in obj.items() if k not in ("terms", "red_flags")}
+    lines = ["{"]
+    for k, v in head.items():
+        lines.append(f' "{k}": {json.dumps(v, ensure_ascii=False)},')
+    lines.append(' "terms": [')
+    lines.append(",\n".join("  " + json.dumps(t, ensure_ascii=False) for t in obj["terms"]))
+    lines.append(" ],")
+    lines.append(' "red_flags": [')
+    lines.append(",\n".join("  " + json.dumps(t, ensure_ascii=False) for t in obj["red_flags"]))
+    lines.append(" ]")
+    lines.append("}")
+    return "\n".join(lines)
+
+
+skeleton_txt = compact(skeleton)
+json.loads(skeleton_txt)  # must stay valid JSON
+
+with open(a.rules, encoding="utf-8") as fh:
+    rules = fh.read()
+
+glob = {k: lists.get(v, []) for k, v in KEY_LIST.items()}
+glob["agreement.bank_label"] = ["Party A", "Party B"]
+glob["agreement.source_quality"] = ["Searchable", "Scan", "Mixed"]
+glob["red_flags.severity"] = lists.get("L_Severity", [])
+glob["red_flags.favoured"] = lists.get("L_Favoured", [])
+
+opt_lines = "\n".join(
+    f"- {f['id']} · {f['name']} · scope {f['scope']} · value keys: {', '.join(f['keys']) or 'text'}"
+    + (f" · choice from: {', '.join(lists.get(f['list'], []))}" if f['list'] else "")
+    for f in opt) or "- (none)"
+
+part_txt = {"all": "all sections", "1": "PART 1 of 2 – sections A-D only (identity, events of default, ATEs, close-out)",
+            "2": "PART 2 of 2 – sections E-H only (credit support, secured/intercreditor, information, regulatory)"}[a.part]
+
+prompt = f"""# ISDA / CSA TERMS EXTRACTION
+Agreement_ID: {a.id}
+Counterparty sub-type: {a.subtype}
+Scope of this run: {part_txt}
+
+The attached file is the full document pack for this agreement. Follow the rules, fill the JSON skeleton at the end, and return it as one JSON code block.
+
+{rules}
+
+## ALLOWED VALUES FOR COMMON KEYS
+```json
+{json.dumps(glob, ensure_ascii=False)}
+```
+
+## FIELDS NOT TARGETED FOR SUB-TYPE {a.subtype} (record only if you come across them)
+{opt_lines}
+
+## JSON SKELETON – fill in and return WITHOUT the _spec objects
+```json
+{skeleton_txt}
+```
+"""
+out = a.out or f"prompt_{a.id}_{a.subtype}_part{a.part}.txt"
+with open(out, "w", encoding="utf-8") as fh:
+    fh.write(prompt)
+log(f"wrote {out} ({len(prompt):,} characters, ~{len(prompt) // 4:,} tokens)")
