@@ -1,0 +1,553 @@
+"""Validate an extraction output and load it into the tracker workbook.
+
+Usage:
+  python load_terms.py --workbook ISDA_CSA_Master_Tracker.xlsx  output.json [output_part2.json ...]
+                       [--dry-run] [--apply-safe-fixes] [--out new_file.xlsx]
+
+Inputs: .json (or .txt / .md containing the JSON code block), or an .xlsx written by the
+work app with sheets 'agreement', 'terms', 'red_flags' (headers = JSON keys).
+
+What it does
+  1. Reads the field Dictionary and Lists from the workbook (single source of truth).
+  2. Checks every row: field / party / status / value format / list values / evidence.
+  3. Writes a review CSV (one line per issue, with a suggestion where one exists).
+  4. Unless --dry-run: replaces this agreement's rows in Agreements / Terms and its
+     extraction-sourced Red Flags, then saves (backup of the original first, unless --out).
+
+It never changes an extracted value on its own. --apply-safe-fixes applies only formatting
+conversions with one possible reading ('250,000' -> 250000, '25%' -> 0.25, 'new york' -> 'New York',
+'2025-12-19' text -> date); every applied fix is listed in the review CSV.
+"""
+import argparse
+import copy
+import csv
+import datetime as dt
+import difflib
+import json
+import os
+import re
+import shutil
+import sys
+
+import openpyxl
+from openpyxl.formula.translate import Translator
+
+from tracker_common import (read_reference, parties_for, log, ALL_VALUE_KEYS, EVIDENCE_KEYS,
+                            JSON_TO_COL, KEY_LIST)
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--workbook", required=True)
+ap.add_argument("inputs", nargs="+")
+ap.add_argument("--dry-run", action="store_true")
+ap.add_argument("--apply-safe-fixes", action="store_true")
+ap.add_argument("--out")
+a = ap.parse_args()
+
+# Synonyms only produce suggestions; they are never applied automatically.
+SYNONYMS = {
+    "ny": "New York", "nyc": "New York", "new york city": "New York", "new york law": "New York",
+    "state of new york": "New York", "england": "English", "english law": "English",
+    "england and wales": "English", "uk": "English", "french law": "French",
+    "us$": "USD", "$": "USD", "usd$": "USD", "€": "EUR", "£": "GBP",
+    "lbd": "LBD", "local business days": "LBD", "business day": "Business days",
+    "calendar day": "Calendar days", "days": "Calendar days",
+    "2002 isda": "ISDA 2002", "isda 2002 master agreement": "ISDA 2002",
+    "1992 isda": "ISDA 1992 Multicurrency", "y": "Yes", "n": "No", "true": "Yes", "false": "No",
+    "cayman": "Cayman Islands", "the cayman islands": "Cayman Islands",
+    "not applicable": "Not elected", "n/a": "Not elected", "none": "Not elected",
+}
+MULT = {"k": 1e3, "m": 1e6, "mm": 1e6, "mn": 1e6, "bn": 1e9, "b": 1e9}
+
+issues = []          # dicts for the review CSV
+fixes = 0
+
+
+def issue(level, f_id, party, seq, column, value, msg, suggestion=""):
+    issues.append(dict(level=level, field_id=f_id, party=party, seq=seq, column=column,
+                       value="" if value is None else str(value)[:200], message=msg,
+                       suggestion="" if suggestion in (None, "") else str(suggestion)))
+
+
+# ------------------------------------------------------------------ input parsing
+def extract_json(txt):
+    m = re.search(r"```(?:json)?\s*(\{.*\})\s*```", txt, re.S)
+    body = m.group(1) if m else txt[txt.find("{"): txt.rfind("}") + 1]
+    return json.loads(body)
+
+
+def read_xlsx_input(path):
+    wb = openpyxl.load_workbook(path, data_only=True)
+
+    def sheet_rows(nm):
+        if nm not in wb.sheetnames:
+            return []
+        rows = list(wb[nm].iter_rows(values_only=True))
+        if not rows:
+            return []
+        hdr = [str(h).strip().lower() if h is not None else "" for h in rows[0]]
+        return [dict(zip(hdr, r)) for r in rows[1:] if any(v not in (None, "") for v in r)]
+
+    ag = sheet_rows("agreement")
+    return {"agreement": ag[0] if ag else {}, "terms": sheet_rows("terms"), "red_flags": sheet_rows("red_flags")}
+
+
+def read_input(path):
+    if path.lower().endswith((".xlsx", ".xlsm")):
+        return read_xlsx_input(path), "xlsx"
+    with open(path, encoding="utf-8") as fh:
+        return extract_json(fh.read()), "json"
+
+
+log(f"reading Dictionary / Lists from {a.workbook}")
+fields, FBY, lists, subtypes = read_reference(a.workbook)
+order = {f["id"]: i for i, f in enumerate(fields)}
+log(f"{len(fields)} fields, {len(lists)} lists")
+
+agreement, terms, flags, self_checks, seg_checks, kinds = {}, [], [], [], [], set()
+for p in a.inputs:
+    log(f"reading {p}")
+    data, kind = read_input(p)
+    kinds.add(kind)
+    for k, v in (data.get("agreement") or {}).items():
+        if v not in (None, "", []) and k not in agreement:
+            agreement[k] = v
+    terms += [t for t in data.get("terms") or [] if isinstance(t, dict)]
+    flags += [r for r in data.get("red_flags") or [] if isinstance(r, dict) and any(r.get(k) for k in ("issue", "field_id"))]
+    if data.get("self_check"):
+        self_checks.append(data["self_check"])
+    if data.get("segment_check"):
+        seg_checks.append(data["segment_check"])
+log(f"{len(terms)} term rows, {len(flags)} red flags from {len(a.inputs)} file(s)")
+
+AID = agreement.get("agreement_id")
+ST = agreement.get("sub_type")
+if not AID:
+    sys.exit("agreement.agreement_id missing – cannot continue")
+if ST not in subtypes:
+    sys.exit(f"agreement.sub_type '{ST}' not in {subtypes}")
+
+
+# ------------------------------------------------------------------ value helpers
+def parse_amount(v):
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return v, None
+    s = str(v).strip().lower()
+    s = re.sub(r"\b(usd|eur|gbp|jpy|chf|cad|aud|hkd|sgd)\b|[$€£]", "", s).strip()
+    m = re.fullmatch(r"([\d][\d,\s']*\.?\d*)\s*(k|m|mm|mn|bn|b|million|billion)?", s)
+    if not m:
+        return None, None
+    num = float(re.sub(r"[,\s']", "", m.group(1)))
+    suf = m.group(2)
+    if suf in ("million",):
+        suf = "m"
+    if suf in ("billion",):
+        suf = "bn"
+    if suf:
+        num *= MULT[suf]
+        return (int(num) if num.is_integer() else num), "suffix"
+    return (int(num) if num.is_integer() else num), "plain"
+
+
+def parse_pct(v):
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return v, None
+    s = str(v).strip()
+    m = re.fullmatch(r"-?\s*(\d+(?:\.\d+)?)\s*%", s)
+    if m:
+        return float(m.group(1)) / 100, "pctsign"
+    try:
+        return float(s), "plain"
+    except ValueError:
+        return None, None
+
+
+def parse_date(v):
+    if isinstance(v, (dt.date, dt.datetime)):
+        return v if isinstance(v, dt.date) else v.date(), None
+    s = str(v).strip()
+    try:
+        return dt.date.fromisoformat(s[:10]), "iso"
+    except ValueError:
+        pass
+    for fmt in ("%d-%b-%Y", "%d %B %Y", "%d %b %Y", "%B %d, %Y", "%b %d, %Y", "%d/%m/%Y"):
+        try:
+            return dt.datetime.strptime(s, fmt).date(), "other"
+        except ValueError:
+            continue
+    return None, None
+
+
+def check_list(val, allowed, key, row_id):
+    """Return the value to store (possibly safe-fixed) and log issues."""
+    global fixes
+    f_id, party, seq = row_id
+    if val in (None, "") or val in allowed:
+        return val
+    s = str(val).strip()
+    ci = next((x for x in allowed if x.lower() == s.lower()), None)
+    if ci:
+        if a.apply_safe_fixes:
+            fixes += 1
+            issue("FIXED", f_id, party, seq, key, val, "case / spacing normalised", ci)
+            return ci
+        issue("WARN", f_id, party, seq, key, val, "off list (case / spacing)", ci)
+        return val
+    sug = SYNONYMS.get(s.lower())
+    if sug not in allowed:
+        close = difflib.get_close_matches(s, allowed, n=1, cutoff=0.6)
+        sug = close[0] if close else ""
+    issue("WARN", f_id, party, seq, key, val, "value not on allowed list", sug)
+    return val
+
+
+# ------------------------------------------------------------------ validate rows
+log("validating rows")
+clean, seen = [], set()
+LIST_ALLOWED = {k: lists.get(v, []) for k, v in KEY_LIST.items()}
+for t in terms:
+    t = {str(k).strip().lower(): v for k, v in t.items() if not str(k).startswith("_")}
+    f_id, party = t.get("field_id"), t.get("party")
+    try:
+        seq = int(t.get("seq") or 1)
+    except (TypeError, ValueError):
+        seq = 1
+    rid = (f_id, party, seq)
+    f = FBY.get(f_id)
+    if not f:
+        issue("ERROR", f_id, party, seq, "field_id", f_id, "unknown field_id – row not loaded",
+              (difflib.get_close_matches(str(f_id), list(FBY), n=1) or [""])[0])
+        continue
+    if party not in parties_for(f):
+        issue("ERROR", f_id, party, seq, "party", party,
+              f"party must be {'/'.join(parties_for(f))} for this field – row not loaded")
+        continue
+    if seq > 1 and not f["repeatable"]:
+        issue("ERROR", f_id, party, seq, "seq", seq, "seq > 1 on a non-repeatable field – row not loaded")
+        continue
+    if rid in seen:
+        issue("ERROR", f_id, party, seq, "", "", "duplicate row – later copy not loaded")
+        continue
+    seen.add(rid)
+    row = {"field_id": f_id, "party": party, "seq": seq}
+    status = t.get("status")
+    row["status"] = check_list(status, LIST_ALLOWED["status"], "status", rid) if status else None
+
+    for k in ALL_VALUE_KEYS:
+        v = t.get(k)
+        if v in (None, "", []):
+            continue
+        if k not in f["keys"]:
+            issue("WARN", f_id, party, seq, k, v, "value in a column this field does not use (kept)")
+        if k in ("amount", "fallback_amount"):
+            num, how = parse_amount(v)
+            if how is None and num is not None:
+                v = num
+            elif num is None:
+                issue("WARN", f_id, party, seq, k, v, "amount is not a number")
+            elif how == "plain" and a.apply_safe_fixes:
+                fixes += 1
+                issue("FIXED", f_id, party, seq, k, v, "text amount converted to number", num)
+                v = num
+            else:
+                issue("WARN", f_id, party, seq, k, v, "amount written as text", num)
+        elif k == "pct":
+            num, how = parse_pct(v)
+            if num is None:
+                issue("WARN", f_id, party, seq, k, v, "pct is not a number")
+            else:
+                if how in ("pctsign", "plain") and a.apply_safe_fixes:
+                    fixes += 1
+                    issue("FIXED", f_id, party, seq, k, v, "text pct converted", num)
+                    v = num
+                elif how:
+                    issue("WARN", f_id, party, seq, k, v, "pct written as text", num)
+                if isinstance(v, (int, float)) and abs(v) > 1:
+                    issue("WARN", f_id, party, seq, k, v, "pct above 1 – decimals expected (0.25 = 25%)", v / 100)
+        elif k == "number":
+            if not isinstance(v, (int, float)):
+                m = re.match(r"\s*(\d+(?:\.\d+)?)", str(v))
+                sug = float(m.group(1)) if m else ""
+                if sug != "" and str(v).strip() == m.group(1) and a.apply_safe_fixes:
+                    fixes += 1
+                    issue("FIXED", f_id, party, seq, k, v, "text number converted", sug)
+                    v = int(sug) if float(sug).is_integer() else sug
+                else:
+                    issue("WARN", f_id, party, seq, k, v, "number is not numeric (put the unit in 'unit')", sug)
+        elif k == "date":
+            d, how = parse_date(v)
+            if d is None:
+                issue("WARN", f_id, party, seq, k, v, "date not readable (YYYY-MM-DD expected)")
+            elif how == "iso" or (how and a.apply_safe_fixes):
+                v = d
+                if how == "other":
+                    fixes += 1
+                    issue("FIXED", f_id, party, seq, k, d, "date format converted", d.isoformat())
+            elif how:
+                issue("WARN", f_id, party, seq, k, v, "date not in YYYY-MM-DD", d.isoformat())
+        elif k == "choice":
+            allowed = lists.get(f["list"], [])
+            if not allowed:
+                issue("WARN", f_id, party, seq, k, v, "field has no choice list – use text (kept)")
+            else:
+                v = check_list(v, allowed, k, rid)
+        elif k in LIST_ALLOWED:
+            v = check_list(v, LIST_ALLOWED[k], k, rid)
+        elif k == "text" and len(str(v).split()) > 60:
+            issue("WARN", f_id, party, seq, k, v, "text longer than 60 words – move commentary to note")
+        row[k] = v
+    for k in EVIDENCE_KEYS:
+        v = t.get(k)
+        if v in (None, ""):
+            continue
+        if k == "confidence":
+            v = check_list(v, LIST_ALLOWED["confidence"], k, rid)
+        if k == "excerpt" and len(str(v).split()) > 40:
+            issue("WARN", f_id, party, seq, k, v, "excerpt longer than 40 words")
+        row[k] = v
+    # content checks
+    blob = " ".join(str(row.get(k, "")) for k in ("text", "note", "excerpt"))
+    if re.search(r"[\w.+-]+@[\w-]+\.[\w.]+", blob):
+        issue("WARN", f_id, party, seq, "text/note/excerpt", "", "contains an email address – remove")
+    if re.search(r"\b\d{8,}\b", blob.replace(",", "").replace(" ", "")) and not row.get("amount"):
+        issue("WARN", f_id, party, seq, "text/note/excerpt", "", "long digit run – check it is not an account number")
+    st = row.get("status")
+    if not st:
+        issue("REVIEW", f_id, party, seq, "status", "", "status missing")
+    elif st == "Present" and not any(row.get(k) not in (None, "") for k in ALL_VALUE_KEYS if k != "affected_party"):
+        issue("REVIEW", f_id, party, seq, "", "", "Present but no value")
+    if st in ("Present", "Not elected", "Illegible") and not (row.get("doc") or row.get("clause")):
+        issue("REVIEW", f_id, party, seq, "doc/clause", "", "no source reference")
+    if st in ("Not found", "Illegible"):
+        issue("REVIEW", f_id, party, seq, "status", st, "needs human check in the documents")
+    if row.get("confidence") == "Low":
+        issue("REVIEW", f_id, party, seq, "confidence", "Low", (row.get("note") or "low confidence")[:150])
+    if st == "Out of scope" and f["tiers"].get(ST) == "R":
+        issue("REVIEW", f_id, party, seq, "status", st, f"targeted field for {ST} marked Out of scope")
+    if st == "Present" and any(k in f["keys"] for k in ("amount", "pct", "number")) \
+            and any(row.get(k) not in (None, "") for k in ("amount", "pct", "number")) \
+            and not row.get("excerpt"):
+        issue("INFO", f_id, party, seq, "excerpt", "", "numeric value without excerpt")
+    clean.append(row)
+
+# completeness: every field/party must exist once (seq 1)
+log("checking completeness")
+have = {(r["field_id"], r["party"], r["seq"]) for r in clean}
+added_blank = added_oos = 0
+for f in fields:
+    for p in parties_for(f):
+        if (f["id"], p, 1) in have:
+            continue
+        if f["tiers"].get(ST) == "R":
+            clean.append({"field_id": f["id"], "party": p, "seq": 1, "status": None})
+            issue("REVIEW", f["id"], p, 1, "", "", "targeted field missing from output (blank row added)")
+            added_blank += 1
+        else:
+            clean.append({"field_id": f["id"], "party": p, "seq": 1, "status": "Out of scope"})
+            added_oos += 1
+clean.sort(key=lambda r: (order[r["field_id"]], {"Both": 0, "Bank": 1, "Cpty": 2}[r["party"]], r["seq"]))
+log(f"{len(clean)} rows to load ({added_blank} blank targeted rows added, {added_oos} Out of scope rows added)")
+
+# red flags
+log("validating red flags")
+good_flags = []
+for fl in flags:
+    fl = {str(k).strip().lower(): v for k, v in fl.items()}
+    if fl.get("field_id") not in FBY:
+        issue("WARN", fl.get("field_id"), "", "", "red_flags.field_id", fl.get("field_id"), "unknown field_id on red flag (kept)")
+    fl["severity"] = check_list(fl.get("severity"), lists.get("L_Severity", []), "red_flags.severity",
+                                (fl.get("field_id"), "", ""))
+    fl["favoured"] = check_list(fl.get("favoured"), lists.get("L_Favoured", []), "red_flags.favoured",
+                                (fl.get("field_id"), "", ""))
+    good_flags.append(fl)
+
+# ------------------------------------------------------------------ report
+stamp = dt.datetime.now().strftime("%Y%m%d-%H%M")
+rep = os.path.join(os.path.dirname(os.path.abspath(a.workbook)), f"review_{AID}_{stamp}.csv")
+with open(rep, "w", newline="", encoding="utf-8-sig") as fh:
+    w = csv.DictWriter(fh, fieldnames=["level", "field_id", "field", "party", "seq", "column", "value",
+                                       "message", "suggestion"])
+    w.writeheader()
+    lvl_order = {"ERROR": 0, "WARN": 1, "REVIEW": 2, "FIXED": 3, "INFO": 4}
+    for i in sorted(issues, key=lambda x: (lvl_order[x["level"]], order.get(x["field_id"], 999))):
+        w.writerow({**i, "field": FBY[i["field_id"]]["name"] if i["field_id"] in FBY else ""})
+counts = {}
+for i in issues:
+    counts[i["level"]] = counts.get(i["level"], 0) + 1
+log("issues: " + ", ".join(f"{k} {counts.get(k, 0)}" for k in ("ERROR", "WARN", "REVIEW", "FIXED", "INFO")))
+st_counts = {}
+for r in clean:
+    st_counts[r.get("status") or "(blank)"] = st_counts.get(r.get("status") or "(blank)", 0) + 1
+log("status mix: " + ", ".join(f"{k} {v}" for k, v in sorted(st_counts.items())))
+for s in seg_checks:
+    log(f"SEGMENT CHECK from extraction: {s}")
+for sc in self_checks:
+    log(f"self-check from extraction: {json.dumps(sc, ensure_ascii=False)[:400]}")
+log(f"review file: {rep}")
+
+if a.dry_run:
+    log("dry run – workbook not changed")
+    sys.exit(0)
+
+# ------------------------------------------------------------------ load
+log("opening workbook for update")
+wb = openpyxl.load_workbook(a.workbook)
+
+
+def headers(ws):
+    return [c.value for c in ws[1]]
+
+
+def formula_template(ws, hdr):
+    """Formulas of row 2 for each formula column (translated per row later)."""
+    out = {}
+    for j, h in enumerate(hdr, 1):
+        v = ws.cell(row=2, column=j).value
+        if isinstance(v, str) and v.startswith("="):
+            out[j] = v
+    return out
+
+
+def styles_row2(ws, ncol):
+    return {j: (ws.cell(row=2, column=j).number_format, copy.copy(ws.cell(row=2, column=j).font),
+                copy.copy(ws.cell(row=2, column=j).alignment)) for j in range(1, ncol + 1)}
+
+
+def put(ws, r, j, v, sty):
+    c = ws.cell(row=r, column=j, value=v)
+    c.number_format, c.font, c.alignment = sty[j]
+
+
+def last_data_row(ws, key_col):
+    r = ws.max_row
+    while r > 1 and ws.cell(row=r, column=key_col).value in (None, ""):
+        r -= 1
+    return r
+
+
+# --- Agreements
+ws = wb["Agreements"]
+hdr = headers(ws)
+H = {h: i + 1 for i, h in enumerate(hdr)}
+ftpl = formula_template(ws, hdr)
+sty = styles_row2(ws, len(hdr))
+target = None
+lastA = last_data_row(ws, H["Agreement_ID"])
+for r in range(2, lastA + 1):
+    if ws.cell(row=r, column=H["Agreement_ID"]).value == AID:
+        target = r
+        break
+if target is None:
+    target = 2 if lastA < 2 else lastA + 1
+    if target > 2 or ws.cell(row=2, column=H["Agreement_ID"]).value:
+        target = max(target, 2)
+amap = {
+    "Agreement_ID": AID, "Counterparty": agreement.get("counterparty"), "Sub_Type": ST,
+    "Bank_Label": agreement.get("bank_label"),
+    "Agreement_Date": parse_date(agreement["agreement_date"])[0] if agreement.get("agreement_date") else None,
+    "Latest_Amendment": parse_date(agreement["latest_amendment"])[0] if agreement.get("latest_amendment") else None,
+    "Documents": "; ".join(agreement["documents"]) if isinstance(agreement.get("documents"), list) else agreement.get("documents"),
+    "Source_Quality": agreement.get("source_quality"),
+    "Populated_By": "Extraction (" + "/".join(sorted(kinds)) + ")", "Populated_On": dt.date.today(),
+}
+for k, v in amap.items():
+    if k in H:
+        put(ws, target, H[k], v, sty)
+for j, fx in ftpl.items():
+    ws.cell(row=target, column=j, value=Translator(fx, origin=f"{openpyxl.utils.get_column_letter(j)}2")
+            .translate_formula(f"{openpyxl.utils.get_column_letter(j)}{target}"))
+tab = ws.tables["tblAgreements"]
+newlast = max(last_data_row(ws, H["Agreement_ID"]), 2)
+tab.ref = f"A1:{openpyxl.utils.get_column_letter(len(hdr))}{newlast}"
+log(f"Agreements: {AID} written to row {target}")
+
+# --- Terms
+ws = wb["Terms"]
+hdr = headers(ws)
+H = {h: i + 1 for i, h in enumerate(hdr)}
+ftpl = formula_template(ws, hdr)
+if not ftpl:
+    sys.exit("Terms row 2 has no formulas – restore them from the template before loading")
+sty = styles_row2(ws, len(hdr))
+input_cols = [h for h in hdr if h and (H[h] not in ftpl)]
+lastT = last_data_row(ws, H["Agreement_ID"])
+keep = []
+for r in range(2, lastT + 1):
+    agid = ws.cell(row=r, column=H["Agreement_ID"]).value
+    if agid in (None, "", AID):
+        continue
+    keep.append({h: ws.cell(row=r, column=H[h]).value for h in input_cols})
+log(f"Terms: keeping {len(keep)} rows of other agreements, loading {len(clean)} rows for {AID}")
+new = []
+for rr in clean:
+    f = FBY[rr["field_id"]]
+    row = {"Agreement_ID": AID, "Section": f["sec"], "Field": f["name"]}
+    for k, v in rr.items():
+        if k in JSON_TO_COL:
+            row[JSON_TO_COL[k]] = v
+    new.append(row)
+allrows = keep + new
+for r in range(2, max(lastT, 2) + 1):          # clear old block
+    for j in range(1, len(hdr) + 1):
+        ws.cell(row=r, column=j).value = None
+for i, row in enumerate(allrows):
+    r = i + 2
+    for h in input_cols:
+        put(ws, r, H[h], row.get(h), sty)
+    for j, fx in ftpl.items():
+        col = openpyxl.utils.get_column_letter(j)
+        put(ws, r, j, Translator(fx, origin=f"{col}2").translate_formula(f"{col}{r}"), sty)
+    if i and i % 200 == 0:
+        log(f"Terms: {i} rows written")
+ws.tables["tblTerms"].ref = f"A1:{openpyxl.utils.get_column_letter(len(hdr))}{max(len(allrows) + 1, 2)}"
+log(f"Terms: {len(allrows)} rows in total")
+
+# --- Red Flags
+ws = wb["Red Flags"]
+hdr = headers(ws)
+H = {h: i + 1 for i, h in enumerate(hdr)}
+ftpl = formula_template(ws, hdr)
+sty = styles_row2(ws, len(hdr))
+lastR = last_data_row(ws, H["Agreement_ID"])
+rf_inputs = [h for h in hdr if H[h] not in ftpl]
+keepF = []
+for r in range(2, lastR + 1):
+    vals = {h: ws.cell(row=r, column=H[h]).value for h in rf_inputs}
+    if not vals.get("Agreement_ID"):
+        continue
+    if vals.get("Agreement_ID") == AID and vals.get("Source") == "Extraction":
+        continue
+    keepF.append(vals)
+nums = [int(m.group(1)) for v in keepF if v.get("Flag_ID") and (m := re.match(r"RF(\d+)", str(v["Flag_ID"])))]
+nxt = max(nums, default=0) + 1
+for fl in good_flags:
+    keepF.append({"Flag_ID": f"RF{nxt:03d}", "Agreement_ID": AID, "Field_ID": fl.get("field_id"),
+                  "Clause": fl.get("clause"), "Issue": fl.get("issue"), "Impact": fl.get("impact"),
+                  "Favoured": fl.get("favoured"), "Severity": fl.get("severity"), "Action": fl.get("action"),
+                  "Flag_Status": "Open", "Raised_On": dt.date.today(), "Owner": None, "Source": "Extraction"})
+    nxt += 1
+for r in range(2, max(lastR, 2) + 1):
+    for j in range(1, len(hdr) + 1):
+        ws.cell(row=r, column=j).value = None
+for i, vals in enumerate(keepF):
+    r = i + 2
+    for h in rf_inputs:
+        put(ws, r, H[h], vals.get(h), sty)
+    for j, fx in ftpl.items():
+        col = openpyxl.utils.get_column_letter(j)
+        put(ws, r, j, Translator(fx, origin=f"{col}2").translate_formula(f"{col}{r}"), sty)
+if not keepF:   # keep the formula row alive in an empty sheet
+    for j, fx in ftpl.items():
+        ws.cell(row=2, column=j, value=fx)
+ws.tables["tblRedFlags"].ref = f"A1:{openpyxl.utils.get_column_letter(len(hdr))}{max(len(keepF) + 1, 2)}"
+log(f"Red Flags: {len(good_flags)} extraction flags loaded for {AID}, {len(keepF)} in total")
+
+wb.calculation.fullCalcOnLoad = True
+if a.out:
+    dest = a.out
+else:
+    bak = a.workbook.replace(".xlsx", f".bak-{stamp}.xlsx")
+    shutil.copy2(a.workbook, bak)
+    log(f"backup: {bak}")
+    dest = a.workbook
+wb.save(dest)
+log(f"saved {dest} – open in Excel (formulas recalculate on open), then check the Validation sheet")
