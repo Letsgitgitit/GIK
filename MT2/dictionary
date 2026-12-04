@@ -1,0 +1,489 @@
+"""Field dictionary + controlled lists for the ISDA / CSA Master Tracker.
+
+Single source of truth: the workbook, the extraction prompt/skeleton and the
+validator are all generated from this file.
+
+Conventions
+- Party codes are Bank / Cpty / Both, never Party A / Party B (the bank is not
+  always Party A in the documents).
+- Scope "Both" = one agreement-level row; "Each" = one row for Bank and one for Cpty
+  (for collateral fields the row party = the party whose threshold / MTA / rights it is).
+- Tier per sub-type: R = required (search for it); O = not targeted (record only if seen,
+  else status "Out of scope").
+"""
+
+SUBTYPES = [
+    # code, segment, description
+    ("HF", "Hedge Fund", "Hedge fund (master / feeder / standalone)"),
+    ("SP-FUND", "Sponsor / PE", "Sponsor fund-level entity (fund, aggregator, sub-line borrower)"),
+    ("SP-PORTCO", "Sponsor / PE", "Sponsor-owned portfolio company (acquisition / LBO hedging)"),
+    ("FI-BANK", "Financial Institution", "Bank / broker-dealer"),
+    ("FI-INS", "Financial Institution", "Insurance / reinsurance"),
+    ("FI-AM", "Financial Institution", "Asset manager signing as agent (SMA / mandates)"),
+    ("CORP", "Corporate", "Corporate (non-sponsor)"),
+]
+SUBTYPE_CODES = [s[0] for s in SUBTYPES]
+
+LISTS = {
+    "L_Status": ["Present", "Not elected", "Silent", "Not found", "Illegible", "Out of scope"],
+    "L_Confidence": ["High", "Medium", "Low"],
+    "L_Party": ["Bank", "Cpty", "Both"],
+    "L_Affected": ["Bank", "Cpty", "Both", "Either"],
+    "L_YN": ["Yes", "No"],
+    "L_SubType": SUBTYPE_CODES,
+    "L_MasterForm": ["ISDA 2002", "ISDA 1992 Multicurrency", "ISDA 1992 Local Currency",
+                     "FBF 2013", "FBF 2007", "FBF 2001", "AFB 1994", "Other"],
+    "L_GovLaw": ["New York", "English", "French", "Irish", "German", "Japanese", "Other"],
+    "L_JurisClause": ["Exclusive", "Non-exclusive", "Not specified"],
+    "L_Ccy": ["USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "HKD", "SGD", "Other"],
+    "L_Period": ["1M", "3M", "6M", "12M", "YTD", "Since peak", "Other"],
+    "L_Unit": ["Calendar days", "Business days", "LBD", "Months", "Years", "Count"],
+    "L_Incorp": ["Cayman Islands", "Delaware", "New York", "Other US state", "BVI", "Bermuda",
+                 "Luxembourg", "Ireland", "England & Wales", "Jersey", "Guernsey", "France",
+                 "Netherlands", "Canada", "Other"],
+    "L_EntityType": ["Exempted LP", "LP", "LLC", "Corporation", "Ltd company", "SCSp / SCS",
+                     "ICAV", "SICAV / SICAF", "SAS / SA", "Trust", "Other"],
+    "L_CrossType": ["Cross default", "Cross acceleration"],
+    "L_CloseOut": ["Close-out Amount", "Market Quotation / Second Method",
+                   "Market Quotation / First Method", "Loss / Second Method",
+                   "Loss / First Method", "FBF replacement value", "Other"],
+    "L_ATESettle": ["One Affected Party (standard)", "Mid-market (two Affected Parties)", "Other"],
+    "L_Netting": ["All transactions", "All transactions (with carve-outs)",
+                  "Per agreed groups only", "Not applicable"],
+    "L_CalcAgent": ["Bank", "Cpty", "Each party", "Third party"],
+    "L_CSAForm": ["2016 VM CSA (NY)", "2016 VM CSA (English, transfer)", "1994 NY CSA (legacy)",
+                  "1995 English CSA (legacy)", "2018 IM CSA / CSD", "FBF Collateral Annex", "Other"],
+    "L_CSADir": ["Two-way", "One-way (Cpty posts)", "One-way (Bank posts)"],
+    "L_Collateral": ["Cash (single ccy)", "Cash (multi ccy)", "Cash + govt bonds",
+                     "Cash + govt + other securities", "Other"],
+    "L_Rehyp": ["Full", "Restricted", "None", "Title transfer"],
+    "L_Custody": ["Held by secured party", "Third-party custodian", "Tri-party", "Custodian permitted"],
+    "L_ValAgent": ["Bank", "Cpty", "Party making the demand", "Other"],
+    "L_SettleTiming": ["Same day", "Same day (cut-off)", "T+1", "T+2", "Other"],
+    "L_Dispute": ["Standard", "Modified"],
+    "L_FallbackTrig": ["EoD", "EoD or TE", "ATE", "Rating downgrade", "Specified Condition", "Other"],
+    "L_ICRanking": ["Super senior", "Pari passu senior", "Senior (behind RCF)", "Junior", "Unsecured"],
+    "L_Frequency": ["Monthly", "Quarterly", "Semi-annual", "Annual", "On request"],
+    "L_Severity": ["High", "Medium", "Low", "Favourable"],
+    "L_Favoured": ["Bank", "Cpty", "Neutral", "Unclear"],
+    "L_FlagStatus": ["Open", "Monitoring", "Closed"],
+    "L_SourceQuality": ["Searchable", "Scan", "Mixed", "Migrated from prior analysis"],
+    "L_NAVBasis": ["Excl. subs/redemptions (performance)", "Incl. subs/redemptions (total NAV)",
+                   "NAV per share", "Not specified"],
+    "L_CondMetric": ["Net worth / NAV", "Rating", "Uncalled commitments", "Leverage", "Other"],
+    "L_Rating": ["AAA", "AA+", "AA", "AA-", "A+", "A", "A-", "BBB+", "BBB", "BBB-", "BB+", "BB", "BB-",
+                 "B+", "B", "B-", "CCC or below", "Ceases to be rated", "Other"],
+    "L_GuarRole": ["Parent / holdco", "Sponsor", "Fund", "Affiliate", "Third party", "Other"],
+    "L_GuarType": ["Unconditional & irrevocable", "Unconditional (revocable)", "Conditional",
+                   "Keepwell / comfort (not a guarantee)", "Other"],
+    "L_GuarLiab": ["Joint and several", "Several", "Sole guarantor"],
+    "L_GuarPay": ["Guarantee of payment", "Guarantee of collection"],
+    "L_YNPartial": ["Yes", "Partial", "No"],
+    "L_Subro": ["Waived", "Deferred until paid in full", "Retained"],
+    "L_GuarTerm": ["Continuing, no termination right", "Terminable on notice (existing obligations survive)",
+                   "Fixed expiry", "Other"],
+    "L_EntityRole": ["Contracting party", "Guarantor", "Investment manager", "General partner",
+                     "Credit support provider", "Other"],
+}
+
+ALL = set(SUBTYPE_CODES)
+FUNDS = {"HF", "SP-FUND", "FI-AM"}
+HFAM = {"HF", "FI-AM"}
+PORTCO = {"SP-PORTCO"}
+PORTCO_CORP = {"SP-PORTCO", "CORP"}
+REGULATED = {"FI-BANK", "FI-INS"}
+
+SECTIONS = {
+    "A": "Identity & documents",
+    "B": "Events of Default",
+    "C": "Additional Termination Events",
+    "D": "Close-out & termination mechanics",
+    "E": "Credit support (CSA)",
+    "F": "Secured / intercreditor",
+    "G": "Information covenants",
+    "H": "Regulatory & protocols",
+    "I": "Guarantee",
+}
+
+# Columns a field may use besides Status/evidence.
+# value columns: Amount, Ccy, Pct, Period, Number, Unit, Date, Choice, Text,
+#                Fallback_Amount, Fallback_Trigger, Affected_Party
+F = []
+
+
+def fld(fid, sec, name, scope, cols, lst, req, look, look_fbf, guide, why, matrix=None, rep=False):
+    F.append(dict(id=fid, sec=sec, name=name, scope=scope, cols=cols, list=lst or "",
+                  req=req, look=look, look_fbf=look_fbf, guide=guide, why=why,
+                  matrix=matrix, repeatable=rep))
+
+
+# ---------------------------------------------------------------- A identity
+fld("A_INCORP", "A", "Jurisdiction of incorporation (Cpty)", "Both", "Choice", "L_Incorp", ALL,
+    "Schedule preamble / opening paragraph; Part 2 tax representations (residence); signature block",
+    "Conditions particulières – comparution des parties",
+    "Where the contracting entity is organised – not where the manager sits.",
+    "Drives which netting / collateral enforceability opinion applies.", matrix="Incorp.")
+fld("A_ENTITY_TYPE", "A", "Legal form (Cpty)", "Both", "Choice", "L_EntityType", ALL,
+    "Schedule preamble", "Comparution des parties",
+    "Legal form as stated in the documents.", "Context for insolvency regime and recourse.")
+fld("A_MULTI_ENTITY", "A", "Multiple counterparty entities / several liability", "Both", "Choice,Text", "L_YN", FUNDS,
+    "Schedule preamble; Part 5 'several and not joint'", "Comparution / clause de solidarité",
+    "Yes if more than one counterparty entity signs; state whether liability is several or joint.",
+    "Several liability means limits and exposure must be set per entity.")
+fld("A_IM", "A", "Investment manager / agent", "Both", "Text", "", FUNDS,
+    "Schedule Part 4/5 'Investment Manager', 'Agent', 'Authorised Representative'", "Mandataire / société de gestion",
+    "Name of the manager or agent and capacity (agent / not contracting in own name).",
+    "Manager-linked ATEs and authority to trade depend on it.")
+fld("A_GP", "A", "General partner / fund manager entity", "Both", "Text", "", {"SP-FUND"},
+    "Schedule preamble; Part 4; fund representations", "Comparution / gérant",
+    "GP or manager entity acting for the fund.", "GP removal and LPA changes are key sponsor-fund triggers.")
+fld("A_CSP", "A", "Credit Support Provider / guarantor", "Each", "Text", "", ALL,
+    "Schedule Part 4(f)/(g) 'Credit Support Provider'", "Garant / Document de garantie",
+    "Name of guarantor or 'None'. If None: status Not elected.",
+    "Whether there is recourse beyond the contracting entity.", matrix="Guarantor / CSP")
+fld("A_CSD", "A", "Credit Support Documents", "Each", "Text", "", ALL,
+    "Schedule Part 4(f) 'Credit Support Document'", "Documents de garantie",
+    "List the documents (guarantee, pledge, CSA if a CSD, control agreement).",
+    "Defines what triggers Credit Support Default.")
+fld("A_MASTER_FORM", "A", "Master agreement form", "Both", "Choice", "L_MasterForm", ALL,
+    "Cover page of the master agreement; Part 5 amendments importing 2002 terms (hybrid)",
+    "Page de garde / Convention-cadre FBF",
+    "Form as signed. Hybrids (1992 importing Close-out Amount) go in Note.",
+    "Determines default close-out mechanics.", matrix="Master")
+fld("A_GOV_LAW", "A", "Governing law", "Both", "Choice", "L_GovLaw", ALL,
+    "Schedule Part 4(h) 'Governing Law'", "Droit applicable", "Governing law of the master agreement.",
+    "Insolvency and enforceability analysis.", matrix="Law")
+fld("A_JURIS", "A", "Jurisdiction clause", "Both", "Choice,Text", "L_JurisClause", ALL,
+    "Section 13(b) as amended in Part 4/5", "Attribution de juridiction",
+    "Exclusive / non-exclusive and which courts.", "Where enforcement action can be brought.")
+fld("A_TERM_CCY", "A", "Termination currency", "Both", "Choice", "L_Ccy", ALL,
+    "Schedule Part 1 'Termination Currency'", "Devise de résiliation", "", "Currency of the close-out claim.")
+fld("A_MULTIBRANCH", "A", "Multibranch party", "Each", "Choice,Text", "L_YN", ALL,
+    "Schedule Part 4(d) 'Multibranch Party'", "Établissements / succursales",
+    "Yes/No per party; list offices in Text without street addresses.", "Booking branch and netting scope.")
+fld("A_LTD_RECOURSE", "A", "Limited recourse / ring-fencing", "Both", "Choice,Text", "L_YN", FUNDS,
+    "Schedule Part 5 'Limited Recourse', 'Non-Recourse', 'Ring-fenced'", "Recours limité",
+    "Yes if recourse is limited to the entity's (or a portfolio's) assets; say to whom recourse is excluded.",
+    "Recovery limited to the contracting entity in a default.", matrix="Ltd recourse")
+
+
+# ---------------------------------------------------------------- I guarantee (one set per guarantor: seq 1, 2…)
+G_LOOK = "Guarantee / Credit Support Document (separate document in the pack); Schedule Part 4 'Credit Support Provider'"
+G_FBF = "Garantie / cautionnement"
+fld("I_GUARANTOR", "I", "Guarantor", "Both", "Choice,Text", "L_GuarRole", ALL, G_LOOK, G_FBF,
+    "Guarantor entity name in Text, role in Choice. Seq 1, 2… for each guarantor; the other guarantee fields use the same seq. No guarantee: status Not elected (or Silent) here and Silent on every other guarantee field.",
+    "Who stands behind the counterparty.", matrix="Guarantor", rep=True)
+fld("I_TYPE", "I", "Guarantee type", "Both", "Choice,Text", "L_GuarType", ALL, G_LOOK, G_FBF,
+    "Unconditional & irrevocable only if the document says both (or equivalent: 'absolute', 'irrevocable', 'unconditional'). Conditions in Text.",
+    "Core of the 'truly unconditional' test.", matrix="Guarantee type", rep=True)
+fld("I_LIABILITY", "I", "Guarantor liability", "Both", "Choice,Text", "L_GuarLiab", ALL, G_LOOK, G_FBF,
+    "Joint and several if several guarantors are each liable for the whole.", "", rep=True)
+fld("I_PAY_COLL", "I", "Guarantee of payment or collection", "Both", "Choice,Text", "L_GuarPay", ALL, G_LOOK, G_FBF,
+    "Payment = primary obligor, no need to pursue the counterparty first; collection = must exhaust remedies first.",
+    "Collection guarantees delay recovery.", rep=True)
+fld("I_WAIVER", "I", "Waiver of suretyship defences", "Both", "Choice,Text", "L_YNPartial", ALL, G_LOOK, G_FBF,
+    "Yes if suretyship / guarantor defences are waived (amendment, extension, release, invalidity of the guaranteed obligations…); Partial if only some.",
+    "", rep=True)
+fld("I_SUBROGATION", "I", "Subrogation", "Both", "Choice,Text", "L_Subro", ALL, G_LOOK, G_FBF,
+    "Guarantor's subrogation / contribution rights against the counterparty.", "Whether the guarantor competes with us in recovery.", rep=True)
+fld("I_CAP", "I", "Guarantee cap", "Both", "Amount,Ccy,Text", "", ALL, G_LOOK, G_FBF,
+    "Present + Amount if capped. No cap or 'unlimited': status Not elected (say 'unlimited' in Text if stated).",
+    "", matrix="Guarantee cap", rep=True)
+fld("I_TERMINATION", "I", "Guarantee termination / expiry", "Both", "Choice,Number,Unit,Date,Text", "L_GuarTerm", ALL,
+    G_LOOK, G_FBF, "Notice period in Number+Unit; expiry in Date.", "Guarantor walking away on notice.", rep=True)
+fld("I_GOV_LAW", "I", "Guarantee governing law", "Both", "Choice", "L_GovLaw", ALL, G_LOOK, G_FBF, "", "", rep=True)
+
+# ---------------------------------------------------------------- B EoDs
+fld("B_FTP_GRACE", "B", "Failure to pay / deliver grace period", "Both", "Number,Unit,Text", "", ALL,
+    "Section 5(a)(i) as amended in Part 5 or amendment agreements", "Défaut de paiement – délai",
+    "Record only if changed from the printed form (2002: 1 LBD; 1992: 3 LBD); otherwise status Silent. Tiered grace periods: longest in Number, detail in Text.",
+    "Time before a missed payment becomes an EoD.")
+fld("B_CROSS_DEFAULT", "B", "Cross Default", "Each", "Amount,Ccy,Pct,Text", "", ALL,
+    "Schedule Part 1(c) 'Cross Default' and 'Threshold Amount'", "Défaut croisé – Seuil",
+    "Fixed threshold in Amount+Ccy; % thresholds in Pct (0.03 = 3%) with basis in Text ('of NAV', 'of shareholders' equity'). If both, fill both.",
+    "Early-warning trigger from other creditors.", matrix="Cross default")
+fld("B_CROSS_TYPE", "B", "Cross default vs cross acceleration", "Both", "Choice,Text", "L_CrossType", ALL,
+    "Section 5(a)(vi) as amended in Part 5 (deletion of 'or becoming capable of being declared')", "Défaut croisé – rédaction",
+    "Cross acceleration if the trigger needs actual acceleration / deletion of 'capable of being declared'.",
+    "Cross acceleration fires much later than cross default.", matrix="Default / accel.")
+fld("B_SPEC_INDEBT", "B", "Specified Indebtedness definition / carve-outs", "Both", "Text", "", ALL,
+    "Schedule Part 1(c) / Part 5 'Specified Indebtedness'", "Endettement visé",
+    "Exclusions (deposits, repo, sec lending, prime brokerage…) and per-party differences.",
+    "Carve-outs can make cross default blind to most of a fund's leverage.")
+fld("B_CSD_EOD", "B", "Credit Support Default modifications", "Both", "Text", "", ALL,
+    "Section 5(a)(iii) as amended in Part 5; CSA Para 13", "Défaut de garantie",
+    "Changes to the standard EoD (e.g. good-faith disputes excluded).", "Whether a failed margin call is a clean EoD.")
+fld("B_BANKRUPTCY", "B", "Bankruptcy modifications", "Both", "Text", "", ALL,
+    "Section 5(a)(vii) as amended in Part 5", "Procédures collectives",
+    "Any narrowing of the bankruptcy limbs.", "Speed of action on insolvency.")
+fld("B_SPEC_TX", "B", "Default under Specified Transaction", "Both", "Text", "", ALL,
+    "Section 5(a)(v) and 'Specified Transaction' definition as amended", "Défaut sur opérations visées",
+    "Scope of transactions and any requirement for full acceleration / cure period.",
+    "Cross-product default reach.")
+fld("B_SPEC_ENTITY", "B", "Specified Entities", "Each", "Text", "", ALL,
+    "Schedule Part 1(a) 'Specified Entity'", "Entités visées",
+    "Entities whose defaults count. 'None / not applicable' = status Not elected.",
+    "Whether affiliate defaults flow through.")
+fld("B_CEUM", "B", "Credit Event Upon Merger", "Each", "Choice,Text", "L_YN", ALL,
+    "Section 5(b)(v) / Schedule Part 1(d)", "Fusion / restructuration",
+    "Yes/No per party; note any narrowing of limbs.", "Protection against restructuring into a weaker entity.")
+fld("B_AET", "B", "Automatic Early Termination", "Each", "Choice", "L_YN", ALL,
+    "Schedule Part 1(e) 'Automatic Early Termination'", "Résiliation automatique",
+    "Yes = elected for that party; No = status Not elected.",
+    "Whether close-out on insolvency is automatic or needs a notice.", matrix="AET")
+fld("B_OTHER_EOD", "B", "Other EoD / non-standard EoD provision", "Both", "Text", "", ALL,
+    "Part 5 and amendment agreements – anything modifying Section 5(a) not captured above (incl. §3(b) changes)",
+    "Cas de défaut additionnels", "One row per provision (Seq 1, 2, 3…).", "Final-sweep capture.", rep=True)
+
+# ---------------------------------------------------------------- C ATEs
+ATE_LOOK = "Schedule Part 1 'Additional Termination Events' (often Part 1(g)/(h)) and amendment agreements"
+ATE_FBF = "Cas de résiliation additionnels"
+fld("C_NAV_1M", "C", "NAV decline – monthly", "Both", "Pct,Period,Choice,Text,Affected_Party", "L_NAVBasis", HFAM | {"SP-FUND"},
+    ATE_LOOK, ATE_FBF,
+    "Decline stored as positive magnitude (0.25 = 25% fall). Choice: whether the measure excludes subscriptions/redemptions (performance), includes them (total NAV) or is per share. Text: which NAV (fund, feeder, master) and other detail.",
+    "Primary objective close-out trigger for funds.", matrix="NAV 1M")
+fld("C_NAV_3M", "C", "NAV decline – quarterly (3M)", "Both", "Pct,Period,Choice,Text,Affected_Party", "L_NAVBasis", HFAM | {"SP-FUND"},
+    ATE_LOOK, ATE_FBF, "As NAV monthly.", "Catches steady bleed below the monthly trigger.", matrix="NAV 3M")
+fld("C_NAV_12M", "C", "NAV decline – annual (12M / YTD)", "Both", "Pct,Period,Choice,Text,Affected_Party", "L_NAVBasis", HFAM | {"SP-FUND"},
+    ATE_LOOK, ATE_FBF, "Use Period 12M or YTD (vs prior 31-Dec).", "Longer-horizon erosion.", matrix="NAV 12M")
+fld("C_NAV_OTHER", "C", "NAV decline – other period", "Both", "Pct,Period,Choice,Text,Affected_Party", "L_NAVBasis", HFAM | {"SP-FUND"},
+    ATE_LOOK, ATE_FBF, "Any other lookback (6M, since peak…); same basis rule as monthly.", "Completeness of NAV triggers.",
+    matrix="Other NAV", rep=True)
+fld("C_NAV_FLOOR", "C", "NAV / net worth floor", "Both", "Amount,Ccy,Pct,Text,Affected_Party", "", HFAM | {"SP-FUND"},
+    ATE_LOOK, ATE_FBF,
+    "Absolute floor in Amount+Ccy; relative floor in Pct with reference and reset rule in Text (short, without repeating the %: 'of 31-Dec NAV, resets yearly'). Step-downs or several floors: one row each (seq 1, 2…).",
+    "Absolute size protection.", matrix="NAV floor", rep=True)
+fld("C_NAV_REPORTING", "C", "Failure to deliver NAV / reports", "Both", "Number,Unit,Text,Affected_Party", "", HFAM,
+    ATE_LOOK, ATE_FBF, "Cure period in Number+Unit.", "Without NAV the NAV triggers can't be monitored.")
+fld("C_KEY_PERSON", "C", "Key person event", "Both", "Number,Unit,Text,Affected_Party", "", FUNDS,
+    ATE_LOOK, ATE_FBF,
+    "Number of key persons and roles, replacement window in Number+Unit. Never write individuals' names – use roles (CIO, founder…).",
+    "Concentration risk on individuals.", matrix="Key person")
+fld("C_IM_CHANGE", "C", "Change / removal of investment manager", "Both", "Text,Affected_Party", "", FUNDS,
+    ATE_LOOK, ATE_FBF, "Trigger, safe harbours, objection window.", "Manager is the real credit for most funds.",
+    matrix="IM change")
+fld("C_IMA_TERM", "C", "IMA termination", "Both", "Text,Affected_Party", "", HFAM,
+    ATE_LOOK, ATE_FBF, "If the same provision as IM change, describe here and reference it in IM change.", "")
+fld("C_REDEMPTION", "C", "Redemption suspension / gating", "Both", "Text,Affected_Party", "", HFAM,
+    ATE_LOOK, ATE_FBF, "Suspension of redemptions, gates, side-pockets.", "Classic early sign of fund distress.")
+fld("C_FUND_DOCS", "C", "Change to fund / constitutional documents", "Both", "Text,Affected_Party", "", FUNDS,
+    ATE_LOOK, ATE_FBF, "Amendments to offering docs / LPA adversely affecting capacity.", "")
+fld("C_REG_STATUS", "C", "Loss of licence / regulatory status", "Both", "Text,Affected_Party", "", FUNDS | REGULATED,
+    ATE_LOOK, ATE_FBF, "Party or manager losing authorisation.", "")
+fld("C_ERISA", "C", "Prohibited transactions (ERISA / other)", "Both", "Text,Affected_Party", "", {"HF", "SP-FUND", "FI-AM"},
+    ATE_LOOK + "; Part 5 ERISA / plan-asset and other 'prohibited transaction' wording", ATE_FBF,
+    "ERISA plan-asset / prohibited-transaction ATEs and any other prohibited-transaction trigger.",
+    "Can force termination of affected trades.", matrix="Prohibited tx")
+fld("C_LEVERAGE", "C", "Leverage / asset coverage breach", "Both", "Pct,Number,Unit,Text,Affected_Party", "", FUNDS,
+    ATE_LOOK + "; fund-document borrowing limits incorporated by reference", ATE_FBF,
+    "Ratio limit in Pct (0.5 = 50% debt / NAV) or Number (e.g. 3 for 300% asset coverage, Unit Count); definition in Text.",
+    "Second half of fund-health monitoring.", matrix="Leverage")
+fld("C_WIND_DOWN", "C", "Wind-down / liquidation decision (non-insolvency)", "Both", "Text,Affected_Party", "", FUNDS,
+    ATE_LOOK + "; also 'compulsory redemption of all shares', 'cease trading', 'dissolution'", ATE_FBF,
+    "Voluntary decision to wind down, liquidate, dissolve or redeem all investors – distinct from insolvency.",
+    "Often the first real event for a fund.", matrix="Wind-down")
+fld("C_UNCALLED", "C", "Uncalled commitments / investor default", "Both", "Amount,Ccy,Pct,Text,Affected_Party", "", {"SP-FUND"},
+    ATE_LOOK, ATE_FBF,
+    "Minimum uncalled commitments (Amount or Pct of total), investor default thresholds.",
+    "Uncalled capital is the real collateral of a sponsor fund.", matrix="Uncalled cap.")
+fld("C_FUND_TERM", "C", "Fund term / investment period end / dissolution", "Both", "Date,Text,Affected_Party", "", {"SP-FUND"},
+    ATE_LOOK, ATE_FBF, "End of commitment period or fund term as a trigger; date if fixed.", "")
+fld("C_SUBLINE", "C", "Subscription facility event", "Both", "Text,Affected_Party", "", {"SP-FUND"},
+    ATE_LOOK, ATE_FBF, "Termination, acceleration or default under the fund's subscription line.",
+    "Sponsor-fund hedges are usually tied to the sub-line.", matrix="Sub-line event")
+fld("C_GP_REMOVAL", "C", "GP / manager removal", "Both", "Text,Affected_Party", "", {"SP-FUND"},
+    ATE_LOOK, ATE_FBF, "For-cause / no-fault removal of GP or manager under the LPA.", "")
+fld("C_CHANGE_CONTROL", "C", "Change of control", "Both", "Text,Affected_Party", "", PORTCO_CORP,
+    ATE_LOOK, ATE_FBF, "Sponsor ceasing to control; link to facility definition if incorporated.",
+    "Exit of the sponsor changes the credit.", matrix="Change of control")
+fld("C_FACILITY", "C", "Senior facility repayment / refinancing / acceleration", "Both", "Text,Affected_Party", "", PORTCO,
+    ATE_LOOK + "; hedging letter / facility agreement if included", ATE_FBF,
+    "Hedge terminates when the hedged loan is repaid, refinanced or accelerated.",
+    "Determines if the hedge survives a refinancing.", matrix="Facility event")
+fld("C_LENDER_STATUS", "C", "Bank ceases to be lender / hedge counterparty", "Both", "Text,Affected_Party", "", PORTCO,
+    ATE_LOOK, ATE_FBF, "", "Loss of secured status if the bank exits the facility.", matrix="Lender status")
+fld("C_RATING_CPTY", "C", "Rating downgrade – counterparty", "Both", "Choice,Text,Affected_Party", "L_Rating", ALL,
+    ATE_LOOK, ATE_FBF,
+    "Choice = trigger level on the S&P / Fitch scale (convert Moody's: Baa3 = BBB-, Ba1 = BB+…); exact wording per agency and any cure in Text.",
+    "Downgrade protection on the client.", matrix="Rating ATE – Cpty")
+fld("C_SOLVENCY", "C", "Solvency / regulatory capital ratio", "Both", "Pct,Text,Affected_Party", "", REGULATED,
+    ATE_LOOK, ATE_FBF, "Ratio level in Pct; ratio name in Text.", "")
+fld("C_RATING_BANK", "C", "Rating downgrade – Bank", "Both", "Choice,Text,Affected_Party", "L_Rating", ALL,
+    ATE_LOOK, ATE_FBF,
+    "Choice = trigger level on the S&P / Fitch scale (convert Moody's: Baa3 = BBB-); exact wording per agency, cure, ceasing to be rated in Text.",
+    "Our own downgrade fires across many counterparties at once.", matrix="Rating ATE – Bank")
+fld("C_ILLEG_FM", "C", "Illegality / Force Majeure modifications", "Both", "Text,Affected_Party", "", ALL,
+    "Section 5(b)(i)/(ii) and Part 5 (impossibility ATEs)", "Illégalité / force majeure", "", "")
+fld("C_OTHER_ATE", "C", "Other ATE", "Both", "Text,Affected_Party", "", ALL,
+    ATE_LOOK, ATE_FBF, "One row per ATE not captured above (Seq 1, 2, 3…).", "Final-sweep capture.", rep=True)
+
+# ---------------------------------------------------------------- D close-out
+fld("D_CLOSEOUT", "D", "Payment measure on early termination", "Both", "Choice,Text", "L_CloseOut", ALL,
+    "1992: Schedule Part 1 'Payments on Early Termination'; 2002: Section 6(e) (Close-out Amount) unless amended in Part 5",
+    "Calcul de la soulte de résiliation",
+    "A 2002 MA uses Close-out Amount unless the Schedule says otherwise – flag any contradiction.",
+    "How the close-out claim is priced.", matrix="Close-out")
+fld("D_ATE_SETTLE", "D", "Settlement basis on one-sided ATEs", "Both", "Choice,Text", "L_ATESettle", ALL,
+    ATE_LOOK + " – look for 'as if two Affected Parties' / mid-market", ATE_FBF,
+    "Mid-market if the ATE is settled as if both parties were Affected.",
+    "Mid-market removes the one-sided pricing benefit.", matrix="ATE settlement")
+fld("D_TERM_WINDOW", "D", "Time limit to exercise termination right", "Both", "Number,Unit,Text", "", ALL,
+    "Part 5 – termination waivers, 'deemed waived', right of Cpty to compel ETD designation",
+    "Délai d'exercice / renonciation",
+    "Days after which the right to terminate lapses; what starts the clock.",
+    "Missed windows permanently lose the right to close out.", matrix="Termination window")
+fld("D_STANDSTILL", "D", "Mandatory notice before designating ETD (standstill)", "Both", "Number,Unit,Text", "", ALL,
+    "Part 1 ATE wording and Part 5 – prior notice periods before an ETD can be designated",
+    "Préavis avant résiliation",
+    "Longest standstill in Number+Unit; which events it applies to in Text.",
+    "Exposure keeps building during the standstill.", matrix="Standstill")
+fld("D_SETOFF", "D", "Set-off", "Both", "Choice,Text", "L_YN", ALL,
+    "Section 6(f) (2002) or Part 5 'Set-off'", "Compensation",
+    "Yes if contractual set-off applies; scope (cross-agreement, affiliates) in Text.",
+    "Ability to reduce the claim with other amounts owed.", matrix="Set-off")
+fld("D_PAY_NETTING", "D", "Multiple transaction payment netting", "Both", "Choice,Text", "L_Netting", ALL,
+    "Schedule Part 4(i) / Section 2(c)(ii)", "Compensation des paiements", "", "Settlement exposure.")
+fld("D_OET", "D", "Optional early termination / break clause", "Both", "Number,Unit,Date,Text", "", PORTCO_CORP,
+    "Schedule Part 5 or Confirmations 'Optional Early Termination', 'Mutual Put'", "Résiliation anticipée optionnelle",
+    "First break in Number+Unit (Years) or Date; mutual or one-way in Text.", "Caps effective tenor of long-dated hedges.",
+    matrix="Break clause")
+fld("D_TRANSFER", "D", "Transfer / novation / orderly termination rights", "Both", "Text", "", ALL,
+    "Section 7 as amended in Part 5; 'Orderly Termination', 'Transfer Period', pre-consented novation",
+    "Cession / transfert",
+    "Rights that let Cpty move trades away or delay close-out.", "Can block or delay close-out.")
+fld("D_SUSP_CAP", "D", "Cap on suspension of payments (Condition End Date)", "Both", "Number,Unit,Text", "", ALL,
+    "Section 2(a)(iii) as amended in Part 5 ('Condition End Date', resumption notice)", "Suspension des paiements",
+    "Max days the non-defaulting party can withhold payments.", "Limits leverage in a workout.")
+fld("D_CALC_AGENT", "D", "Calculation Agent", "Both", "Choice,Text", "L_CalcAgent", ALL,
+    "Schedule Part 4(e) 'Calculation Agent'", "Agent de calcul", "", "")
+fld("D_LIABILITY", "D", "Limitation of liability", "Both", "Text", "", FUNDS,
+    "Part 5 'Limitation of Liability', 'Excluded Persons'", "Limitation de responsabilité", "", "")
+fld("D_OTHER", "D", "Other non-standard provision", "Both", "Text", "", ALL,
+    "Part 5 and amendments – anything affecting close-out not captured above", "Autres dispositions",
+    "One row per provision (Seq 1, 2, 3…).", "Final-sweep capture.", rep=True)
+
+# ---------------------------------------------------------------- E CSA
+CSA_LOOK = "CSA Paragraph 13 (NY) / Paragraph 11 (English)"
+CSA_FBF = "Annexe de remise en garantie – conditions particulières"
+fld("E_CSA", "E", "Credit support in place", "Both", "Choice,Text", "L_YN", ALL,
+    "Document list; CSA cover page", "Annexe de remise en garantie", "", "Collateralised or not.", matrix="CSA")
+fld("E_CSA_FORM", "E", "CSA form", "Both", "Choice,Text", "L_CSAForm", ALL,
+    "CSA cover page", CSA_FBF, "If both a VM and an IM document exist, choose VM here and capture IM in E_IM_REG.",
+    "", matrix="CSA form")
+fld("E_DIRECTION", "E", "Direction", "Both", "Choice", "L_CSADir", ALL, CSA_LOOK, CSA_FBF, "", "",
+    matrix="Direction")
+fld("E_THRESHOLD", "E", "Threshold", "Each", "Amount,Ccy,Text,Fallback_Amount,Fallback_Trigger,Cond", "", ALL,
+    CSA_LOOK + " 'Threshold'", CSA_FBF,
+    "Amount as a plain number. If the document drops it (e.g. to zero on EoD) fill Fallback_Amount + Fallback_Trigger. Tiered (e.g. by net worth or rating): one row per tier, seq 1 = highest tier, with Cond_Metric and Cond_From / Cond_To (same currency as Amount; rating tiers: rating in Text).",
+    "Uncollateralised exposure allowed.", matrix="Threshold", rep=True)
+fld("E_MTA", "E", "Minimum Transfer Amount", "Each", "Amount,Ccy,Text,Fallback_Amount,Fallback_Trigger,Cond", "", ALL,
+    CSA_LOOK + " 'Minimum Transfer Amount'", CSA_FBF,
+    "Write exactly what the document says even if it looks like a typo; explain in Note and set confidence Low. Tiered (e.g. by net worth or rating): one row per tier, seq 1 = highest tier, with Cond_Metric and Cond_From / Cond_To (same currency as Amount; rating tiers: rating in Text).",
+    "Residual uncollateralised exposure.", matrix="MTA", rep=True)
+fld("E_ROUNDING", "E", "Rounding", "Both", "Amount,Ccy,Text", "", ALL, CSA_LOOK + " 'Rounding'", CSA_FBF, "", "")
+fld("E_IA", "E", "Independent Amount", "Each", "Amount,Ccy,Pct,Text,Cond", "", ALL,
+    CSA_LOOK + " 'Independent Amount'; Confirmations", CSA_FBF,
+    "Row party = party that posts the IA. Fixed amount in Amount; % of notional in Pct; 'per Confirmation' in Text. Tiered (e.g. by net worth or rating): one row per tier, seq 1 = highest tier, with Cond_Metric and Cond_From / Cond_To (same currency as Amount; rating tiers: rating in Text).",
+    "Buffer above MtM – key for funds.", matrix="IA", rep=True)
+fld("E_IM_REG", "E", "Regulatory initial margin (UMR) documents", "Both", "Choice,Text", "L_YN", ALL,
+    "Document list; 2018 IM CSA / CSD; custodian control agreements", "Marge initiale réglementaire", "", "")
+fld("E_ELIGIBLE", "E", "Eligible collateral", "Each", "Choice,Text", "L_Collateral", ALL,
+    CSA_LOOK + " 'Eligible Collateral', 'Eligible Currency'", CSA_FBF,
+    "Row party = party that posts. Category in Choice; detail and valuation % in Text.",
+    "Liquidity of what we receive.", matrix="Eligible coll.")
+fld("E_HAIRCUTS", "E", "Haircuts / valuation percentages", "Both", "Text", "", ALL,
+    CSA_LOOK + " 'Valuation Percentage', 'FX Haircut'", CSA_FBF, "", "")
+fld("E_REHYP", "E", "Rehypothecation / use of collateral", "Each", "Choice,Text", "L_Rehyp", ALL,
+    CSA_LOOK + " Paragraph 6(c)", CSA_FBF,
+    "Row party = party HOLDING the collateral (its right to reuse). Title transfer CSAs = 'Title transfer'.",
+    "Whether collateral can fund us.", matrix="Rehyp")
+fld("E_CUSTODY", "E", "Custody / segregation", "Each", "Choice,Text", "L_Custody", ALL,
+    CSA_LOOK + " 'Custodian'; Control Agreement", CSA_FBF,
+    "Row party = party holding the collateral.", "Access to collateral in a default.")
+fld("E_VAL_AGENT", "E", "Valuation Agent", "Both", "Choice,Text", "L_ValAgent", ALL, CSA_LOOK + " 'Valuation Agent'",
+    CSA_FBF, "", "")
+fld("E_SETTLE", "E", "Transfer timing", "Both", "Choice,Text", "L_SettleTiming", ALL,
+    CSA_LOOK + " 'Transfer Timing', 'Regular Settlement Day', 'Notification Time'", CSA_FBF,
+    "Cut-off times in Text.", "Speed of margin collection.", matrix="Settlement")
+fld("E_INTEREST", "E", "Interest on cash collateral", "Both", "Text", "", ALL,
+    CSA_LOOK + " 'Interest Rate'", CSA_FBF, "Rate, spread, negative interest, frequency.", "")
+fld("E_DISPUTE", "E", "Dispute resolution", "Both", "Choice,Text", "L_Dispute", ALL,
+    CSA_LOOK + " 'Resolution Time', Paragraph 5 amendments", CSA_FBF,
+    "Modified if split-the-difference or thresholds apply.", "Collateral we can collect during disputes.")
+fld("E_SPEC_COND", "E", "ATEs are Specified Conditions", "Each", "Choice,Text", "L_YN", ALL,
+    "NY CSA Para 13 'Specified Condition'; English CSA – usually not applicable", CSA_FBF,
+    "Row party = the Affected Party. Yes = an ATE on that party lets the other suspend collateral transfers.",
+    "Margin freeze on ATE without designating an ETD.", matrix="ATE = Spec. Cond.")
+fld("E_CURE", "E", "CSA transfer failure cure period", "Both", "Number,Unit,Text", "", ALL,
+    "NY CSA Paragraph 7 as amended in Para 13", CSA_FBF, "Only if changed from standard (2 LBD transfer failure).", "")
+fld("E_RATING_LINKED", "E", "Ratings-linked threshold / MTA", "Both", "Choice,Text", "L_YN", PORTCO_CORP | REGULATED,
+    CSA_LOOK, CSA_FBF, "Yes if any CSA amount changes with a rating; the tiers themselves go in the Threshold / MTA / IA rows.", "")
+fld("E_OTHER", "E", "Other non-standard CSA provision", "Both", "Text", "", ALL, CSA_LOOK, CSA_FBF,
+    "One row per provision (Seq 1, 2, 3…).", "Final-sweep capture.", rep=True)
+
+# ---------------------------------------------------------------- F secured
+SEC_LOOK = "Hedging letter / facility agreement / intercreditor agreement (if in the document pack); Schedule Part 5 references to them"
+fld("F_SECURED", "F", "Secured hedging", "Both", "Choice,Text", "L_YN", PORTCO, SEC_LOOK, "Sûretés",
+    "If the pack does not contain the facility or intercreditor, status Not found and say so in Note.",
+    "Recovery depends on security, not the ISDA.", matrix="Secured")
+fld("F_SECURITY_DOCS", "F", "Security / facility documents referenced", "Both", "Text", "", PORTCO, SEC_LOOK, "Sûretés",
+    "Names and dates of facility / intercreditor / security documents.", "")
+fld("F_RANKING", "F", "Ranking under intercreditor", "Both", "Choice,Text", "L_ICRanking", PORTCO, SEC_LOOK,
+    "Rang", "", "Recovery waterfall.", matrix="IC ranking")
+fld("F_VOTING", "F", "Hedge counterparty voting / enforcement rights", "Both", "Text", "", PORTCO, SEC_LOOK, "", "", "")
+fld("F_TERM_RESTRICT", "F", "Restrictions on hedge termination", "Both", "Text", "", PORTCO, SEC_LOOK, "",
+    "Cases where the intercreditor limits our right to terminate / close out.",
+    "Can override ISDA termination rights.")
+fld("F_HEDGE_POLICY", "F", "Hedging requirements / restrictions", "Both", "Text", "", PORTCO, SEC_LOOK, "",
+    "Mandatory hedging %, permitted hedging, hedge counterparty eligibility.", "")
+
+# ---------------------------------------------------------------- G info
+fld("G_FIN_STMTS", "G", "Annual financial statements", "Both", "Number,Unit,Text", "", ALL,
+    "Schedule Part 3 'Documents to be delivered'", "Remise de documents",
+    "Days after year-end in Number+Unit; audited or not in Text.", "Monitoring.")
+fld("G_INTERIM", "G", "Interim / NAV statements", "Both", "Choice,Number,Unit,Text", "L_Frequency", FUNDS,
+    "Schedule Part 3", "Remise de documents", "Frequency in Choice; deadline in Number+Unit.",
+    "Feeds NAV trigger monitoring.")
+fld("G_OTHER_REPORTS", "G", "Other reporting (investor / LP / risk reports)", "Both", "Text", "", FUNDS,
+    "Schedule Part 3", "Remise de documents", "", "")
+fld("G_NOTIFY", "G", "Obligation to notify EoD / ATE", "Both", "Choice,Text", "L_YN", ALL,
+    "Section 3(b) / Part 5 notification covenants", "Obligation d'information", "", "Self-reporting of triggers.")
+
+# ---------------------------------------------------------------- H regulatory
+fld("H_REG_CLASS", "H", "EMIR / Dodd-Frank classification", "Both", "Text", "", ALL,
+    "Schedule Part 7 / protocol adherence; EMIR NFC representation", "Statut réglementaire", "", "")
+fld("H_STAY", "H", "Resolution stay protocols", "Both", "Text", "", ALL,
+    "Part 5/7 – ISDA Resolution Stay Protocols, QFC rules, jurisdictional modules", "Suspension (résolution)", "", "")
+fld("H_BAILIN", "H", "Bail-in recognition", "Both", "Choice,Text", "L_YN", ALL,
+    "Part 5/7 – Article 55 BRRD bail-in clause / protocol", "Renflouement interne", "", "")
+
+FIELDS = F
+FIELD_BY_ID = {f["id"]: f for f in F}
+
+# Recap matrix: (field_id, party mode) — label comes from the field's matrix label.
+# party mode: Both / Each / Cpty / Bank
+MATRIX_GROUPS = [
+    ("Identity", [("A_INCORP", "Both"), ("A_MASTER_FORM", "Both"), ("A_GOV_LAW", "Both"), ("A_LTD_RECOURSE", "Both")]),
+    ("Guarantee", [("I_GUARANTOR", "Both"), ("I_TYPE", "Both"), ("I_CAP", "Both")]),
+    ("Events of Default", [("B_CROSS_DEFAULT", "Each"), ("B_CROSS_TYPE", "Both"), ("B_AET", "Each")]),
+    ("ATEs – fund health", [("C_NAV_1M", "Both"), ("C_NAV_3M", "Both"), ("C_NAV_12M", "Both"), ("C_NAV_OTHER", "Both"),
+                            ("C_NAV_FLOOR", "Both"), ("C_LEVERAGE", "Both"), ("C_KEY_PERSON", "Both"),
+                            ("C_IM_CHANGE", "Both"), ("C_WIND_DOWN", "Both"), ("C_ERISA", "Both"),
+                            ("C_UNCALLED", "Both"), ("C_SUBLINE", "Both")]),
+    ("ATEs – PortCo", [("C_CHANGE_CONTROL", "Both"), ("C_FACILITY", "Both"), ("C_LENDER_STATUS", "Both")]),
+    ("ATEs – ratings", [("C_RATING_BANK", "Both"), ("C_RATING_CPTY", "Both")]),
+    ("Close-out", [("D_CLOSEOUT", "Both"), ("D_ATE_SETTLE", "Both"), ("D_TERM_WINDOW", "Both"),
+                   ("D_STANDSTILL", "Both"), ("D_SETOFF", "Both"), ("D_OET", "Both")]),
+    ("CSA", [("E_CSA", "Both"), ("E_CSA_FORM", "Both"), ("E_DIRECTION", "Both"), ("E_THRESHOLD", "Each"),
+             ("E_MTA", "Each"), ("E_IA", "Cpty"), ("E_ELIGIBLE", "Cpty"), ("E_REHYP", "Bank"),
+             ("E_SETTLE", "Both"), ("E_SPEC_COND", "Cpty")]),
+    ("Secured", [("F_SECURED", "Both"), ("F_RANKING", "Both")]),
+]
+
+# Fields added or changed in v3 – used for top-up prompts on packs extracted with v2
+TOPUP = {
+    "v3": ["I_GUARANTOR", "I_TYPE", "I_LIABILITY", "I_PAY_COLL", "I_WAIVER", "I_SUBROGATION", "I_CAP",
+           "I_TERMINATION", "I_GOV_LAW", "C_NAV_1M", "C_NAV_3M", "C_NAV_12M", "C_NAV_OTHER", "C_NAV_FLOOR",
+           "C_LEVERAGE", "C_WIND_DOWN", "C_ERISA", "C_RATING_BANK", "C_RATING_CPTY",
+           "E_THRESHOLD", "E_MTA", "E_IA", "E_RATING_LINKED"],
+}
