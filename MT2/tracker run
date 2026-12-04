@@ -12,6 +12,7 @@ Commands
       Writes a paste-ready extraction prompt (rules + JSON skeleton).
   python tracker_run.py template [file.xlsx]
       Writes a blank tracker.
+The modules are unpacked once into a 'tracker_lib' folder next to this file (readable .py files, no temp folder).
 Writes review_<Agreement_ID>_<time>.csv next to the workbook for every agreement loaded.
 """
 import datetime as dt
@@ -21,7 +22,6 @@ import re
 import runpy
 import shutil
 import sys
-import tempfile
 
 SOURCES = {}
 
@@ -1424,6 +1424,7 @@ ap.add_argument("inputs", nargs="+")
 ap.add_argument("--dry-run", action="store_true")
 ap.add_argument("--apply-safe-fixes", action="store_true")
 ap.add_argument("--out")
+ap.add_argument("--review-dir", help="folder for the review CSV (default: next to the workbook)")
 a = ap.parse_args()
 
 # Synonyms only produce suggestions; they are never applied automatically.
@@ -1474,11 +1475,26 @@ def read_xlsx_input(path):
     return {"agreement": ag[0] if ag else {}, "terms": sheet_rows("terms"), "red_flags": sheet_rows("red_flags")}
 
 
+def read_text(path):
+    raw = open(path, "rb").read()
+    for enc in ("utf-8-sig", "cp1252", "latin-1"):
+        try:
+            txt = raw.decode(enc)
+            if enc != "utf-8-sig":
+                log(f"{os.path.basename(path)}: not saved as UTF-8 – read as {enc}")
+            return txt
+        except UnicodeDecodeError:
+            continue
+
+
 def read_input(path):
     if path.lower().endswith((".xlsx", ".xlsm")):
         return read_xlsx_input(path), "xlsx"
-    with open(path, encoding="utf-8") as fh:
-        return extract_json(fh.read()), "json"
+    try:
+        return extract_json(read_text(path)), "json"
+    except json.JSONDecodeError as e:
+        sys.exit(f"{path}: not valid JSON ({e}). Usual causes: the answer was cut off, or text outside the "
+                 f"JSON block was copied. Check the end of the file.")
 
 
 log(f"reading Dictionary / Lists from {a.workbook}")
@@ -1785,7 +1801,7 @@ for e in entities:
 
 # ------------------------------------------------------------------ report
 stamp = dt.datetime.now().strftime("%Y%m%d-%H%M")
-rep = os.path.join(os.path.dirname(os.path.abspath(a.workbook)), f"review_{AID}_{stamp}.csv")
+rep = os.path.join(a.review_dir or os.path.dirname(os.path.abspath(a.workbook)), f"review_{AID}_{stamp}.csv")
 with open(rep, "w", newline="", encoding="utf-8-sig") as fh:
     w = csv.DictWriter(fh, fieldnames=["level", "field_id", "field", "party", "seq", "column", "value",
                                        "message", "suggestion"])
@@ -2388,13 +2404,25 @@ Fill `self_check` with the field_ids you marked Not found, Illegible or Low conf
 '''
 
 
+LIB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tracker_lib")
+
+
 def _unpack():
-    tmp = tempfile.mkdtemp(prefix="tracker_")
+    """Write the modules to tracker_lib\\ next to this script (no temp folder). Only changed files are rewritten."""
+    os.makedirs(LIB, exist_ok=True)
     for name, src in SOURCES.items():
-        with open(os.path.join(tmp, name), "w", encoding="utf-8") as fh:
+        path = os.path.join(LIB, name)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                if fh.read() == src:
+                    continue
+        except OSError:
+            pass
+        with open(path, "w", encoding="utf-8") as fh:
             fh.write(src)
-    sys.path.insert(0, tmp)
-    return tmp
+    if LIB not in sys.path:
+        sys.path.insert(0, LIB)
+    return LIB
 
 
 def _run(tmp, script, argv):
@@ -2409,8 +2437,27 @@ def _run(tmp, script, argv):
         return 0
 
 
+def _read_text(path):
+    raw = open(path, "rb").read()
+    for enc in ("utf-8-sig", "cp1252", "latin-1"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+
+
+def _writable(path):
+    if not os.path.exists(path):
+        return True
+    try:
+        with open(path, "a+b"):
+            return True
+    except PermissionError:
+        return False
+
+
 def _agreement_id(path):
-    txt = open(path, encoding="utf-8").read()
+    txt = _read_text(path)
     m = re.search(r"```(?:json)?\s*(\{.*\})\s*```", txt, re.S)
     body = m.group(1) if m else txt[txt.find("{"): txt.rfind("}") + 1]
     return (json.loads(body).get("agreement") or {}).get("agreement_id")
@@ -2437,7 +2484,7 @@ def cmd_template(args):
 
 def cmd_prompt(args):
     tmp = _unpack()
-    tpl = os.path.join(tmp, "template.xlsx")
+    tpl = os.path.join(tmp, "_template.xlsx")
     _run(tmp, "build_workbook.py", [tpl, "--empty"])
     _run(tmp, "make_prompt.py", ["--template", tpl, "--rules", os.path.join(tmp, "EXTRACTION_RULES.md")] + args)
 
@@ -2462,7 +2509,7 @@ def cmd_build(args):
         try:
             aid = _agreement_id(f)
         except Exception as e:  # noqa: BLE001
-            print(f"[run] cannot read {f}: {e} - skipped", flush=True)
+            print(f"[run] cannot read {f}: {e} - skipped (cut-off answer or text outside the JSON?)", flush=True)
             continue
         if not aid:
             print(f"[run] {f}: no agreement_id - skipped", flush=True)
@@ -2472,6 +2519,8 @@ def cmd_build(args):
     for aid, fs in groups.items():
         print(f"[run]   {aid}: {', '.join(os.path.basename(x) for x in fs)}", flush=True)
 
+    if "--dry-run" not in flags and not _writable(out):
+        sys.exit(f"[run] {out} is open (probably in Excel) - close it and run again")
     if "--dry-run" not in flags and not no_carry and previous is None and os.path.exists(out):
         stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
         previous = out.replace(".xlsx", f".bak-{stamp}.xlsx")
@@ -2479,12 +2528,12 @@ def cmd_build(args):
         print(f"[run] existing workbook backed up to {previous} (manual inputs will be carried over)", flush=True)
 
     tmp = _unpack()
-    target = out if "--dry-run" not in flags else os.path.join(tmp, "dry.xlsx")
+    target = out if "--dry-run" not in flags else os.path.join(tmp, "_dry_run.xlsx")
     _run(tmp, "build_workbook.py", [target, "--empty"])
     failed = []
     for aid, fs in groups.items():
         print(f"[run] ---- {aid}", flush=True)
-        argv = ["--workbook", target] + fs + ["--out", target] + flags
+        argv = ["--workbook", target] + fs + ["--out", target, "--review-dir", os.path.dirname(out)] + flags
         if _run(tmp, "load_terms.py", argv):
             failed.append(aid)
     if previous and not no_carry and "--dry-run" not in flags:
