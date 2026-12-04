@@ -2056,7 +2056,7 @@ import os
 
 from tracker_common import read_reference, parties_for, log, EVIDENCE_KEYS, KEY_LIST
 
-PARTS = {"all": set("ABCDEFGH"), "1": set("ABCD"), "2": set("EFGH")}
+PARTS = {"all": None, "1": set("AIBCD"), "2": None}   # None = filled from the dictionary below
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--template", required=True)
@@ -2075,7 +2075,13 @@ if a.subtype not in subtypes:
     raise SystemExit(f"sub-type must be one of {subtypes}")
 log(f"{len(fields)} fields, {len(lists)} lists")
 
-secs = PARTS[a.part]
+ALL_SECS = {f["sec"] for f in fields}
+if a.part == "all":
+    secs = ALL_SECS
+elif a.part == "1":
+    secs = PARTS["1"] & ALL_SECS
+else:
+    secs = ALL_SECS - PARTS["1"]          # part 2 = everything not in part 1, so no section can be missed
 only = None
 if a.topup:
     only = {f["id"] for f in fields if a.topup in f.get("changed", "").split(",")}
@@ -2166,8 +2172,9 @@ if only is not None:
     topup_txt = ("\n**TOP-UP RUN** – this pack was extracted before. Fill ONLY the fields in the skeleton below "
                  "(and entities). Your values replace the earlier ones for these fields, so give every row of each "
                  "field again (all tiers / all guarantors), not just changes. Red flags: only new ones about these fields.\n")
-part_txt = {"all": "all sections", "1": "PART 1 of 2 – sections A-D only (identity, events of default, ATEs, close-out)",
-            "2": "PART 2 of 2 – sections E-H only (credit support, secured/intercreditor, information, regulatory)"}[a.part]
+part_txt = {"all": "all sections",
+            "1": "PART 1 of 2 – identity, guarantee, events of default, ATEs, close-out",
+            "2": "PART 2 of 2 – credit support, secured/intercreditor, information, regulatory"}[a.part]
 
 prompt = f"""# ISDA / CSA TERMS EXTRACTION
 Agreement_ID: {a.id}
