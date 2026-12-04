@@ -145,3 +145,6 @@ Fill `self_check` with the field_ids you marked Not found, Illegible or Low conf
 
 
 prompt --id 21760 --subtype SP-FUND --fields I_GUARANTOR,I_TYPE,I_LIABILITY,I_PAY_COLL,I_WAIVER,I_SUBROGATION,I_CAP,I_TERMINATION,I_GOV_LAW
+
+
+`choice` = the rating exactly as named in the trigger wording, converted to the S&P / Fitch scale if needed (Moody's Baa3 = BBB-, Ba1 = BB+ …). NEVER shift it by a notch: "below BBB-" → BBB-; "BBB- or lower" → BBB-; "falls below investment grade" → BBB-. Start `text` with the exact comparison words from the document ("rated below BBB-", "BBB- or lower", "ceases to be rated"), then the other agencies and any cure period.
