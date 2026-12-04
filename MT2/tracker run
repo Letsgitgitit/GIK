@@ -1403,7 +1403,6 @@ conversions with one possible reading ('250,000' -> 250000, '25%' -> 0.25, 'new 
 """
 import argparse
 import copy
-import csv
 import datetime as dt
 import difflib
 import json
@@ -1802,13 +1801,23 @@ for e in entities:
 # ------------------------------------------------------------------ report
 stamp = dt.datetime.now().strftime("%Y%m%d-%H%M")
 rep = os.path.join(a.review_dir or os.path.dirname(os.path.abspath(a.workbook)), f"review_{AID}_{stamp}.csv")
+CSV_COLS = ["level", "field_id", "field", "party", "seq", "column", "value", "message", "suggestion"]
+
+
+def csv_cell(v):
+    # plain-Python CSV quoting (the csv module is avoided: some application-control tools block its compiled part)
+    v = "" if v is None else str(v)
+    if any(ch in v for ch in (",", '"', "\n", "\r")):
+        v = '"' + v.replace('"', '""') + '"'
+    return v
+
+
 with open(rep, "w", newline="", encoding="utf-8-sig") as fh:
-    w = csv.DictWriter(fh, fieldnames=["level", "field_id", "field", "party", "seq", "column", "value",
-                                       "message", "suggestion"])
-    w.writeheader()
+    fh.write(",".join(CSV_COLS) + "\r\n")
     lvl_order = {"ERROR": 0, "WARN": 1, "REVIEW": 2, "FIXED": 3, "INFO": 4}
     for i in sorted(issues, key=lambda x: (lvl_order[x["level"]], order.get(x["field_id"], 999))):
-        w.writerow({**i, "field": FBY[i["field_id"]]["name"] if i["field_id"] in FBY else ""})
+        row = {**i, "field": FBY[i["field_id"]]["name"] if i["field_id"] in FBY else ""}
+        fh.write(",".join(csv_cell(row.get(k)) for k in CSV_COLS) + "\r\n")
 counts = {}
 for i in issues:
     counts[i["level"]] = counts.get(i["level"], 0) + 1
