@@ -1,0 +1,774 @@
+"""Build the ISDA / CSA Master Tracker workbook from dictionary.py (+ example data).
+
+Usage:  python build_workbook.py [output.xlsx] [--empty]
+        --empty  -> template without the Client 1-3 worked examples
+"""
+import sys
+import datetime as dt
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.utils import get_column_letter as L
+from openpyxl.worksheet.datavalidation import DataValidation
+from openpyxl.worksheet.table import Table, TableStyleInfo
+from openpyxl.formatting.rule import FormulaRule
+from openpyxl.workbook.defined_name import DefinedName
+from openpyxl.comments import Comment
+
+import dictionary as D
+
+OUT = next((a for a in sys.argv[1:] if not a.startswith("--")), "ISDA_CSA_Master_Tracker.xlsx")
+EMPTY = "--empty" in sys.argv
+if not EMPTY:
+    import examples as EX
+
+
+def step(msg):
+    print(f"[build] {msg}", flush=True)
+
+
+# ------------------------------------------------------------------ styles
+GREEN = "006A4E"
+GREEN_LIGHT = "E8F1EC"
+GREEN_MID = "BFD9CB"
+GREY = "6B7B73"
+GREY_LIGHT = "F2F2F2"
+AMBER = "FFF2CC"
+RED_LIGHT = "F8D7DA"
+FONT = "Arial"
+
+f_base = Font(name=FONT, size=9)
+f_bold = Font(name=FONT, size=9, bold=True)
+f_hdr = Font(name=FONT, size=9, bold=True, color="FFFFFF")
+f_title = Font(name=FONT, size=14, bold=True, color=GREEN)
+f_sub = Font(name=FONT, size=9, italic=True, color=GREY)
+f_formula = Font(name=FONT, size=9, color="000000")
+f_blue = Font(name=FONT, size=9, color="0000FF")
+fill_hdr = PatternFill("solid", fgColor=GREEN)
+fill_hdr_f = PatternFill("solid", fgColor=GREY)
+fill_band = PatternFill("solid", fgColor=GREEN_LIGHT)
+fill_mid = PatternFill("solid", fgColor=GREEN_MID)
+fill_input = PatternFill("solid", fgColor="FFFDE7")
+fill_grey = PatternFill("solid", fgColor=GREY_LIGHT)
+wrap = Alignment(wrap_text=True, vertical="top")
+center = Alignment(horizontal="center", vertical="center", wrap_text=True)
+thin = Side(style="thin", color="D0D7D3")
+box = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+MAXR = 20000          # Terms rows covered by names / formulas
+MAXAG = 100           # agreements shown on matrix / validation
+
+wb = Workbook()
+wb.remove(wb.active)
+
+
+def header(ws, row, labels, formula_cols=(), widths=None, height=30):
+    for i, lab in enumerate(labels, 1):
+        c = ws.cell(row=row, column=i, value=lab)
+        c.font = f_hdr
+        c.fill = fill_hdr_f if i in formula_cols else fill_hdr
+        c.alignment = center
+        c.border = box
+    ws.row_dimensions[row].height = height
+    if widths:
+        for i, w in enumerate(widths, 1):
+            ws.column_dimensions[L(i)].width = w
+
+
+def name(nm, ref):
+    wb.defined_names[nm] = DefinedName(nm, attr_text=ref)
+
+
+def title(ws, text, sub=None):
+    ws["A1"] = text
+    ws["A1"].font = f_title
+    if sub:
+        ws["A2"] = sub
+        ws["A2"].font = f_sub
+
+
+# ================================================================== README
+step("README")
+ws = wb.create_sheet("README")
+ws.sheet_view.showGridLines = False
+ws.column_dimensions["A"].width = 3
+ws.column_dimensions["B"].width = 28
+ws.column_dimensions["C"].width = 110
+ws["B1"] = "ISDA / CSA Master Tracker"
+ws["B1"].font = f_title
+ws["B2"] = f"Template v1 · generated {dt.date.today():%d-%b-%Y} · one fact, entered once, in a typed field"
+ws["B2"].font = f_sub
+readme = [
+    ("HOW IT WORKS", None),
+    ("Data sheets", "Agreements (one row per agreement) · Entities (one row per legal entity: contracting parties, guarantors, manager – RICOS IDs go here) · Terms (one row per agreement × field × party × seq) · Red Flags."),
+    ("Rebuilds", "tracker_run.py rebuilds this workbook from the JSON files. It carries over from the previous workbook: RICOS_ID and Notes (Entities), Reviewed_By / Reviewed_On / Notes (Agreements) and Manual red flags. Edits typed into Terms are NOT carried over – correct the JSON or add a top-up file instead."),
+    ("Views", "Recap Matrix (one row per agreement, key terms) · Deep Dive (pick an agreement, see every field) · Validation (what still needs a human). All formulas – never type into them."),
+    ("Reference", "Dictionary (every field: type, allowed list, where to look, segment tiers) · Lists (controlled vocabularies). Change fields here, not in the views."),
+    ("CONVENTIONS", None),
+    ("Parties", "Bank / Cpty / Both – never Party A / Party B, because the bank is not always Party A. Agreements!Bank_Label records which label the bank has in the documents."),
+    ("Amounts", "Plain numbers in Amount (250000, not '250k' / 'USD 250,000'); ISO code in Ccy. Displays format themselves."),
+    ("Percentages", "Decimals in Pct (0.25 = 25%). NAV declines are stored as positive magnitudes (0.25 = a 25% fall). Lookback in Period."),
+    ("Days", "Number + Unit (Calendar days / Business days / LBD)."),
+    ("'Drops to zero'", "Fallback_Amount + Fallback_Trigger (e.g. MTA 250000 USD, fallback 0 on 'EoD or TE')."),
+    ("Choice vs Text", "Choice = value from the field's list (dropdown). Text = short detail. Note = commentary / anomalies. Only Text, Note and Excerpt are free text."),
+    ("Status (required)", "Present – elected / specified, value filled · Not elected – explicitly disapplied · Silent – documents don't address it, printed-form default applies (for ATEs: no such ATE) · Not found – should be there, couldn't locate → human · Illegible – found but unreadable scan → human · Out of scope – not targeted for this sub-type."),
+    ("Confidence", "High / Medium / Low. Amounts read from scans: at most Medium unless the figure appears twice. Anything that looks like a typo: Low, with explanation in Note."),
+    ("Evidence", "Doc (which document, e.g. 'Amendment 2 (07-Mar-2023)'), Clause, Page (if shown), Excerpt (short verbatim text). Amended_By = the document that set the current value."),
+    ("Repeatable fields", "Other EoD / ATE / provision rows, NAV other period, NAV floor steps, threshold / MTA / IA tiers and guarantee fields: one row per item, Seq 1, 2, 3… Matrix shows Seq 1 plus '+n'; Deep Dive shows Seq 1-3 (Other fields 1-5)."),
+    ("Tiers", "Threshold / MTA / IA that depend on net worth, rating etc.: one row per tier, Seq 1 = highest tier. Cond_Metric (Net worth / NAV, Rating…) with Cond_From / Cond_To in the same currency (rating tiers: rating in Text). Displays as '25m USD [NW ≥1bn]'."),
+    ("NAV triggers", "Pct = size of fall, Period = lookback, Choice = basis: Excl. subs/redemptions (performance) · Incl. subs/redemptions (total NAV) · NAV per share · Not specified. Displays as '25% 1M (excl. red.)'."),
+    ("Guarantees", "One set of I_ fields per guarantor (Seq 1, 2…). Matrix 'Unconditional' is computed on guarantor Seq 1: Yes = Unconditional & irrevocable AND no cap · Yes (caveat) = same, but collection-only, defences not waived or terminable on notice stated explicitly · No = other type or capped · Check = type or cap missing / not found / illegible · No guarantee. Blank, N/A or silent secondary fields never count as No."),
+    ("RICOS", "Per entity in Entities!RICOS_ID (yellow until filled). Matrix column A shows Entity Seq 1 = the main contracting party."),
+    ("Segment tiers", "Dictionary columns HF … CORP: R = required (search for it), O = not targeted (record only if seen, otherwise status 'Out of scope'). Tier shows per row in Terms."),
+    ("ADDING AN AGREEMENT", None),
+    ("1", "Add a row in Agreements (Agreement_ID convention: <short name>-<master>-<year>, e.g. C4-ISDA-2024; pick Sub_Type)."),
+    ("2", "Add its Terms rows (from the extraction output, or by pasting a skeleton block). Keep the grey formula columns filled down (Key, Tier, Display, Check, List)."),
+    ("3", "Open Validation: fix every 'Review' line; filter Terms → Check column for the detail."),
+    ("4", "Add any Red Flags (link Agreement_ID + Field_ID)."),
+    ("COLOUR KEY", None),
+    ("Green header", "Input column – type or paste here."),
+    ("Grey header", "Formula column – fill down, never overwrite."),
+    ("Amber row in Terms", "Check column has an issue."),
+    ("POWER BI", None),
+    ("Load", "Agreements, Terms, Red Flags, Dictionary (Excel tables tblAgreements, tblTerms, tblRedFlags, tblDictionary). Relationships: Agreements[Agreement_ID] 1-* Terms / Red Flags; Dictionary[Field_ID] 1-* Terms / Red Flags. Use typed columns (Amount, Pct, Number…) for measures; Display only for labels."),
+    ("WORKED EXAMPLES", None),
+    ("Clients 1-3", "Migrated from the prior tracker (written analysis, not the signed documents): Doc = 'Prior analysis', confidence Medium, no excerpts. Blank required rows are fields the prior analysis did not cover – they show in Validation on purpose. Individuals' names were not carried over."),
+]
+if EMPTY:
+    readme = readme[:readme.index(("WORKED EXAMPLES", None))]
+r = 4
+for k, v in readme:
+    if v is None:
+        r += 1
+        ws.cell(row=r, column=2, value=k).font = Font(name=FONT, size=10, bold=True, color=GREEN)
+        ws.cell(row=r, column=2).fill = fill_band
+        ws.cell(row=r, column=3).fill = fill_band
+    else:
+        ws.cell(row=r, column=2, value=k).font = f_bold
+        c = ws.cell(row=r, column=3, value=v)
+        c.font = f_base
+        c.alignment = wrap
+        ws.cell(row=r, column=2).alignment = wrap
+    r += 1
+
+# ================================================================== Lists
+step("Lists")
+ws = wb.create_sheet("Lists")
+col = 1
+for nm, vals in D.LISTS.items():
+    ws.cell(row=1, column=col, value=nm).font = f_hdr
+    ws.cell(row=1, column=col).fill = fill_hdr
+    for i, v in enumerate(vals, 2):
+        ws.cell(row=i, column=col, value=v).font = f_base
+    name(nm, f"Lists!${L(col)}$2:${L(col)}${len(vals) + 1}")
+    ws.column_dimensions[L(col)].width = max(14, max(len(str(v)) for v in vals + [nm]) + 2)
+    col += 1
+# L_None (fields without a list)
+ws.cell(row=1, column=col, value="L_None").font = f_hdr
+ws.cell(row=1, column=col).fill = fill_hdr
+ws.cell(row=2, column=col, value="(no list – use Text)").font = f_base
+name("L_None", f"Lists!${L(col)}$2:${L(col)}$2")
+ws.column_dimensions[L(col)].width = 22
+col += 2
+# sub-type table
+for j, h in enumerate(["Sub_Type", "Segment", "Description"]):
+    c = ws.cell(row=1, column=col + j, value=h)
+    c.font = f_hdr
+    c.fill = fill_hdr
+for i, s in enumerate(D.SUBTYPES, 2):
+    for j, v in enumerate(s):
+        ws.cell(row=i, column=col + j, value=v).font = f_base
+name("T_SubTypes", f"Lists!${L(col)}$2:${L(col + 2)}${len(D.SUBTYPES) + 1}")
+ws.column_dimensions[L(col)].width = 12
+ws.column_dimensions[L(col + 1)].width = 22
+ws.column_dimensions[L(col + 2)].width = 55
+ws.freeze_panes = "A2"
+
+# ================================================================== Dictionary
+step("Dictionary")
+ws = wb.create_sheet("Dictionary")
+dcols = ["Field_ID", "Section", "Section_Name", "Field", "Scope", "Value_Columns", "List", "Matrix_Label",
+         "Repeatable", "Changed_In", "Look_In_ISDA", "Look_In_FBF", "Guidance", "Why_It_Matters"] + D.SUBTYPE_CODES
+NBASE = len(dcols) - len(D.SUBTYPE_CODES)
+header(ws, 1, dcols, widths=[18, 8, 20, 36, 8, 30, 14, 16, 10, 10, 50, 28, 60, 40] + [9] * len(D.SUBTYPE_CODES))
+CHANGED = {fid: v for v, ids in getattr(D, "TOPUP", {}).items() for fid in ids}
+for i, f in enumerate(D.FIELDS, 2):
+    vals = [f["id"], f["sec"], D.SECTIONS[f["sec"]], f["name"], f["scope"], f["cols"], f["list"],
+            f["matrix"] or "", "Yes" if f["repeatable"] else "No", CHANGED.get(f["id"], ""),
+            f["look"], f["look_fbf"], f["guide"], f["why"]]
+    vals += ["R" if s in f["req"] else "O" for s in D.SUBTYPE_CODES]
+    for j, v in enumerate(vals, 1):
+        c = ws.cell(row=i, column=j, value=v)
+        c.font = f_base
+        c.alignment = wrap if j in (4, 6, 11, 12, 13, 14) else Alignment(vertical="top")
+        if j > NBASE:
+            c.alignment = Alignment(horizontal="center", vertical="top")
+            if v == "R":
+                c.fill = fill_mid
+ndict = len(D.FIELDS) + 1
+tab = Table(displayName="tblDictionary", ref=f"A1:{L(len(dcols))}{ndict}")
+tab.tableStyleInfo = TableStyleInfo(name="TableStyleLight1", showRowStripes=False)
+ws.add_table(tab)
+ws.freeze_panes = "B2"
+DICT_ID = "Dictionary!$A$2:$A$300"
+DICT_TIERS = f"Dictionary!${L(NBASE + 1)}$2:${L(len(dcols))}$300"
+DICT_TIER_HDR = f"Dictionary!${L(NBASE + 1)}$1:${L(len(dcols))}$1"
+name("D_ID", DICT_ID)
+name("D_List", "Dictionary!$G$2:$G$300")
+name("D_Field", "Dictionary!$D$2:$D$300")
+name("D_Tiers", DICT_TIERS)
+name("D_TierHdr", DICT_TIER_HDR)
+
+# ================================================================== Agreements
+step("Agreements")
+ws = wb.create_sheet("Agreements")
+acols = ["Agreement_ID", "Counterparty", "Sub_Type", "Segment", "Bank_Label", "Agreement_Date",
+         "Latest_Amendment", "Documents", "Source_Quality", "Populated_By", "Populated_On",
+         "Reviewed_By", "Reviewed_On", "Notes"]
+header(ws, 1, acols, formula_cols=(4,), widths=[18, 40, 11, 20, 11, 13, 13, 70, 22, 16, 13, 12, 13, 40])
+ags = [] if EMPTY else EX.AGREEMENTS
+nag = max(len(ags), 1)
+for i in range(2, nag + 2):
+    a = ags[i - 2] if ags else {}
+    for j, k in enumerate(acols, 1):
+        c = ws.cell(row=i, column=j, value=a.get(k))
+        c.font = f_base
+        c.alignment = wrap
+    ws.cell(row=i, column=4, value=f'=IFERROR(VLOOKUP(C{i},T_SubTypes,2,0),"")')
+    for j in (6, 7, 11, 13):
+        ws.cell(row=i, column=j).number_format = "dd-mmm-yyyy"
+tab = Table(displayName="tblAgreements", ref=f"A1:{L(len(acols))}{nag + 1}")
+tab.tableStyleInfo = TableStyleInfo(name="TableStyleLight1", showRowStripes=False)
+ws.add_table(tab)
+ws.freeze_panes = "B2"
+for rng, lst in [("C2:C1000", "L_SubType"), ("E2:E1000", '"Party A,Party B"'), ("I2:I1000", "L_SourceQuality")]:
+    dv = DataValidation(type="list", formula1=f"={lst}" if lst.startswith("L_") else lst, allow_blank=True)
+    ws.add_data_validation(dv)
+    dv.add(rng)
+for rng in ("F2:F1000", "G2:G1000", "K2:K1000", "M2:M1000"):
+    dv = DataValidation(type="date", operator="greaterThan", formula1="1", allow_blank=True)
+    ws.add_data_validation(dv)
+    dv.add(rng)
+name("A_ID", "Agreements!$A$2:$A$1000")
+name("A_Cpty", "Agreements!$B$2:$B$1000")
+name("A_SubType", "Agreements!$C$2:$C$1000")
+name("A_Segment", "Agreements!$D$2:$D$1000")
+name("A_Date", "Agreements!$F$2:$F$1000")
+name("A_Amend", "Agreements!$G$2:$G$1000")
+
+# ================================================================== Terms
+step("Terms – assembling rows")
+TCOLS = ["Key", "Agreement_ID", "Section", "Field_ID", "Field", "Party", "Seq", "Tier", "Status",
+         "Amount", "Ccy", "Pct", "Period", "Number", "Unit", "Date", "Choice", "Text",
+         "Fallback_Amount", "Fallback_Trigger", "Cond_Metric", "Cond_From", "Cond_To", "Affected_Party",
+         "Confidence", "Doc", "Clause", "Page", "Excerpt", "Note", "Amended_By", "Display", "Check", "List"]
+TC = {k: L(i) for i, k in enumerate(TCOLS, 1)}
+FORMULA_COLS = {TCOLS.index(k) + 1 for k in ("Key", "Tier", "Display", "Check", "List")}
+
+rows = []
+if not EMPTY:
+    given = {}
+    for t in EX.TERMS:
+        given[(t["Agreement_ID"], t["Field_ID"], t["Party"], t["Seq"])] = t
+        assert t["Field_ID"] in D.FIELD_BY_ID, t["Field_ID"]
+    used = set()
+    for a in EX.AGREEMENTS:
+        st = a["Sub_Type"]
+        for f in D.FIELDS:
+            parties = ["Both"] if f["scope"] == "Both" else ["Bank", "Cpty"]
+            for p in parties:
+                seqs = sorted({k[3] for k in given if k[:3] == (a["Agreement_ID"], f["id"], p)}) or [1]
+                for s in seqs:
+                    k = (a["Agreement_ID"], f["id"], p, s)
+                    if k in given:
+                        row = dict(given[k])
+                        used.add(k)
+                    else:
+                        row = dict(Agreement_ID=k[0], Field_ID=k[1], Party=p, Seq=s)
+                        if st not in f["req"]:
+                            row["Status"] = "Out of scope"
+                    row["Section"] = f["sec"]
+                    row["Field"] = f["name"]
+                    rows.append(row)
+    missing = set(given) - used
+    assert not missing, f"example rows with wrong party/scope: {missing}"
+step(f"Terms – writing {len(rows)} rows")
+
+ws = wb.create_sheet("Terms")
+widths = {"Key": 14, "Agreement_ID": 15, "Section": 7, "Field_ID": 17, "Field": 32, "Party": 7, "Seq": 5,
+          "Tier": 5, "Status": 11, "Amount": 14, "Ccy": 6, "Pct": 7, "Period": 8, "Number": 8, "Unit": 12,
+          "Date": 11, "Choice": 22, "Text": 45, "Fallback_Amount": 11, "Fallback_Trigger": 12,
+          "Cond_Metric": 14, "Cond_From": 14, "Cond_To": 14,
+          "Affected_Party": 9, "Confidence": 10, "Doc": 20, "Clause": 14, "Page": 6, "Excerpt": 35,
+          "Note": 40, "Amended_By": 20, "Display": 30, "Check": 30, "List": 12}
+header(ws, 1, TCOLS, formula_cols=FORMULA_COLS, widths=[widths[k] for k in TCOLS])
+c = TC
+
+
+def terms_formulas(r):
+    key = f'=IF({c["Agreement_ID"]}{r}="","",{c["Agreement_ID"]}{r}&"|"&{c["Field_ID"]}{r}&"|"&{c["Party"]}{r}&"|"&{c["Seq"]}{r})'
+    tier = (f'=IFERROR(INDEX(D_Tiers,MATCH({c["Field_ID"]}{r},D_ID,0),'
+            f'MATCH(INDEX(A_SubType,MATCH({c["Agreement_ID"]}{r},A_ID,0)),D_TierHdr,0)),"")')
+    J, K, Lc, M, N, O, P, Q, R_, S, T, CM, CF, CT, FID = (f"{c[x]}{r}" for x in
+                                         ["Amount", "Ccy", "Pct", "Period", "Number", "Unit", "Date", "Choice",
+                                          "Text", "Fallback_Amount", "Fallback_Trigger", "Cond_Metric",
+                                          "Cond_From", "Cond_To", "Field_ID"])
+    I = f"{c['Status']}{r}"
+    B = f"{c['Agreement_ID']}{r}"
+    SEC = f"{c['Section']}{r}"
+
+    def ab(x):   # compact amount: 250,000 / 1.5m / 2bn
+        return f'IF(ABS({x})>=1E9,ROUND({x}/1E9,2)&"bn",IF(ABS({x})>=1E6,ROUND({x}/1E6,2)&"m",TEXT({x},"#,##0")))'
+
+    def short(x, n):
+        return f'IF(LEN({x})>{n},LEFT({x},{n - 3})&"...",{x})'
+
+    nav = (f'IF({Q}="Excl. subs/redemptions (performance)"," (excl. red.)",'
+           f'IF({Q}="Incl. subs/redemptions (total NAV)"," (incl. red.)",IF({Q}="NAV per share"," (per share)","")))')
+    core = (f'IF({FID}="I_GUARANTOR",{short(R_, 40)}&IF({Q}<>""," ("&{Q}&")",""),'
+            f'IF(ISNUMBER({J}),{ab(J)}&IF({K}<>""," "&{K},""),'
+            f'IF(ISNUMBER({Lc}),TEXT({Lc},"0%")&IF({M}<>""," "&{M},"")&{nav}'
+            f'&IF(AND({M}="",{R_}<>"")," "&{short(R_, 40)},""),'
+            f'IF(ISNUMBER({N}),IF({SEC}="C","Yes – ","")&{N}&IF({O}<>""," "&{O},""),'
+            f'IF(ISNUMBER({P}),TEXT({P},"dd-mmm-yyyy"),'
+            f'IF({Q}<>"",{Q},IF({R_}<>"",{short(R_, 60)},IF({J}<>"",{J}&" (text)","Yes"))))))))')
+    fb = f'IF({T}<>""," (→ "&IF(ISNUMBER({S}),{ab(S)},"?")&" on "&{T}&")","")'
+    cond = (f'IF({CM}<>""," ["&IF({CM}="Net worth / NAV","NW",{CM})'
+            f'&IF(ISNUMBER({CF})," ≥"&{ab(CF)},"")&IF(ISNUMBER({CT})," <"&{ab(CT)},"")&"]","")')
+    disp = (f'=IF(OR({B}="",{I}=""),"",IF({I}="Present",{core}&{fb}&{cond},IF({I}="Not elected","No",'
+            f'IF({I}="Silent","None (silent)",IF({I}="Out of scope","—","⚠ "&{I})))))')
+    H, V, W, X, AE = (f"{c[x]}{r}" for x in ["Tier", "Confidence", "Doc", "Clause", "List"])
+    chk = (f'=IF({B}="","",IF({I}="","Not populated; ",'
+           f'IF(COUNTIF(L_Status,{I})=0,"Status off list; ","")'
+           f'&IF(AND({I}="Present",COUNTA({J},{Lc},{N},{P},{Q},{R_})=0),"Present but no value; ","")'
+           f'&IF(AND({J}<>"",NOT(ISNUMBER({J}))),"Amount not numeric; ","")'
+           f'&IF(AND(ISNUMBER({J}),{K}=""),"Ccy missing; ","")'
+           f'&IF(AND({Lc}<>"",NOT(ISNUMBER({Lc}))),"Pct not numeric; ","")'
+           f'&IF(AND({Q}<>"",IFERROR(COUNTIF(INDIRECT({AE}),{Q}),0)=0),"Choice off list; ","")'
+           f'&IF(AND({I}="Present",{W}="",{X}=""),"No source; ","")'
+           f'&IF({V}="Low","Low confidence; ","")'
+           f'&IF(OR({I}="Not found",{I}="Illegible"),"Needs human review; ","")'
+           f'&IF(AND({H}="R",{I}="Out of scope"),"Required but Out of scope; ","")))')
+    lst = f'=IF({c["Field_ID"]}{r}="","",IFERROR(IF(INDEX(D_List,MATCH({c["Field_ID"]}{r},D_ID,0))="","L_None",INDEX(D_List,MATCH({c["Field_ID"]}{r},D_ID,0))),"L_None"))'
+    return {"Key": key, "Tier": tier, "Display": disp, "Check": chk, "List": lst}
+
+
+nrows = max(len(rows), 1)
+for i in range(nrows):
+    r = i + 2
+    row = rows[i] if rows else {}
+    fx = terms_formulas(r)
+    for j, k in enumerate(TCOLS, 1):
+        v = fx[k] if k in fx else row.get(k)
+        cell = ws.cell(row=r, column=j, value=v)
+        cell.font = f_base
+        if k in ("Text", "Note", "Excerpt", "Display", "Check", "Field"):
+            cell.alignment = Alignment(vertical="top", wrap_text=False)
+    ws.cell(row=r, column=TCOLS.index("Amount") + 1).number_format = "#,##0"
+    for k_ in ("Fallback_Amount", "Cond_From", "Cond_To"):
+        ws.cell(row=r, column=TCOLS.index(k_) + 1).number_format = "#,##0"
+    ws.cell(row=r, column=TCOLS.index("Pct") + 1).number_format = "0.0%"
+    ws.cell(row=r, column=TCOLS.index("Date") + 1).number_format = "dd-mmm-yyyy"
+last = nrows + 1
+tab = Table(displayName="tblTerms", ref=f"A1:{L(len(TCOLS))}{last}")
+tab.tableStyleInfo = TableStyleInfo(name="TableStyleLight1", showRowStripes=False)
+ws.add_table(tab)
+ws.freeze_panes = "F2"
+ws.column_dimensions[c["List"]].hidden = True
+
+dvs = [("Status", "=L_Status"), ("Party", "=L_Party"), ("Ccy", "=L_Ccy"), ("Period", "=L_Period"),
+       ("Unit", "=L_Unit"), ("Fallback_Trigger", "=L_FallbackTrig"), ("Affected_Party", "=L_Affected"),
+       ("Confidence", "=L_Confidence"), ("Agreement_ID", "=A_ID"), ("Field_ID", "=D_ID"),
+       ("Cond_Metric", "=L_CondMetric"),
+       ("Choice", f"=INDIRECT(${c['List']}2)")]
+for k, f1 in dvs:
+    dv = DataValidation(type="list", formula1=f1, allow_blank=True)
+    dv.error = "Value not on the list for this column / field"
+    dv.errorTitle = "Off-list value"
+    ws.add_data_validation(dv)
+    dv.add(f"{c[k]}2:{c[k]}{MAXR}")
+for k in ("Amount", "Fallback_Amount", "Number", "Cond_From", "Cond_To"):
+    dv = DataValidation(type="decimal", operator="greaterThanOrEqual", formula1="0", allow_blank=True)
+    dv.error = "Numbers only (no text, no currency)"
+    ws.add_data_validation(dv)
+    dv.add(f"{c[k]}2:{c[k]}{MAXR}")
+dv = DataValidation(type="decimal", operator="between", formula1="-1", formula2="10", allow_blank=True)
+dv.error = "Decimal: 0.25 = 25%"
+ws.add_data_validation(dv)
+dv.add(f"{c['Pct']}2:{c['Pct']}{MAXR}")
+dv = DataValidation(type="date", operator="greaterThan", formula1="1", allow_blank=True)
+ws.add_data_validation(dv)
+dv.add(f"{c['Date']}2:{c['Date']}{MAXR}")
+
+ws.conditional_formatting.add(f"A2:{L(len(TCOLS) - 1)}{MAXR}",
+                              FormulaRule(formula=[f'AND(${c["Check"]}2<>"",${c["Agreement_ID"]}2<>"")'],
+                                          fill=PatternFill("solid", fgColor=AMBER)))
+ws.conditional_formatting.add(f"A2:{L(len(TCOLS) - 1)}{MAXR}",
+                              FormulaRule(formula=[f'${c["Status"]}2="Out of scope"'],
+                                          font=Font(name=FONT, size=9, color="A0A0A0")))
+
+for nm, k in [("T_Key", "Key"), ("T_Agreement", "Agreement_ID"), ("T_Status", "Status"), ("T_Display", "Display"),
+              ("T_Conf", "Confidence"), ("T_Clause", "Clause"), ("T_Page", "Page"), ("T_Note", "Note"),
+              ("T_Excerpt", "Excerpt"), ("T_Text", "Text"),
+              ("T_FieldID", "Field_ID"), ("T_Party", "Party"), ("T_Choice", "Choice"), ("T_Section", "Section"), ("T_Amended", "Amended_By"), ("T_Check", "Check"), ("T_Tier", "Tier"),
+              ("T_Doc", "Doc")]:
+    name(nm, f"Terms!${c[k]}$2:${c[k]}${MAXR}")
+
+# ================================================================== Entities
+step("Entities")
+ws = wb.create_sheet("Entities")
+ecols = ["Key", "Agreement_ID", "Seq", "Entity_Name", "Role", "Jurisdiction", "RICOS_ID", "Notes"]
+header(ws, 1, ecols, formula_cols=(1,), widths=[18, 15, 5, 45, 20, 16, 14, 40])
+ws.cell(row=2, column=1, value='=IF(B2="","",B2&"|"&C2)').font = f_base
+for j in range(2, len(ecols) + 1):
+    ws.cell(row=2, column=j).font = f_base
+ws.cell(row=2, column=7).fill = fill_input
+tab = Table(displayName="tblEntities", ref=f"A1:{L(len(ecols))}2")
+tab.tableStyleInfo = TableStyleInfo(name="TableStyleLight1", showRowStripes=False)
+ws.add_table(tab)
+ws.freeze_panes = "C2"
+for col_, lst in [("B", "=A_ID"), ("E", "=L_EntityRole"), ("F", "=L_Incorp")]:
+    dv = DataValidation(type="list", formula1=lst, allow_blank=True)
+    ws.add_data_validation(dv)
+    dv.add(f"{col_}2:{col_}5000")
+ws.conditional_formatting.add("G2:G5000", FormulaRule(formula=['AND($B2<>"",$G2="")'], fill=fill_input))
+name("E_Key", "Entities!$A$2:$A$5000")
+name("E_RICOS", "Entities!$G$2:$G$5000")
+
+# ================================================================== Red Flags
+step("Red Flags")
+ws = wb.create_sheet("Red Flags")
+rcols = ["Flag_ID", "Agreement_ID", "Field_ID", "Field", "Clause", "Issue", "Impact", "Favoured",
+         "Severity", "Action", "Flag_Status", "Raised_On", "Owner", "Source"]
+header(ws, 1, rcols, formula_cols=(4,), widths=[8, 15, 17, 30, 16, 55, 45, 10, 11, 45, 11, 12, 10, 11])
+flags = [] if EMPTY else EX.RED_FLAGS
+nfl = max(len(flags), 1)
+for i in range(nfl):
+    r = i + 2
+    fl = flags[i] if flags else (None,) * 8
+    vals = [f"RF{i + 1:03d}" if flags else None, fl[0], fl[1], f'=IFERROR(INDEX(D_Field,MATCH(C{r},D_ID,0)),"")',
+            fl[2], fl[3], fl[4], fl[5], fl[6], fl[7], "Open" if flags else None,
+            dt.date(2026, 12, 3) if flags else None, None, "Migration" if flags else None]
+    for j, v in enumerate(vals, 1):
+        cell = ws.cell(row=r, column=j, value=v)
+        cell.font = f_base
+        cell.alignment = wrap
+    ws.cell(row=r, column=12).number_format = "dd-mmm-yyyy"
+tab = Table(displayName="tblRedFlags", ref=f"A1:{L(len(rcols))}{nfl + 1}")
+tab.tableStyleInfo = TableStyleInfo(name="TableStyleLight1", showRowStripes=False)
+ws.add_table(tab)
+ws.freeze_panes = "C2"
+for col_, lst in [("B", "A_ID"), ("C", "D_ID"), ("H", "L_Favoured"), ("I", "L_Severity"), ("K", "L_FlagStatus"), ("N", '"Extraction,Manual,Migration"')]:
+    dv = DataValidation(type="list", formula1=lst if lst.startswith('"') else f"={lst}", allow_blank=True)
+    ws.add_data_validation(dv)
+    dv.add(f"{col_}2:{col_}2000")
+for sev, colr in [("High", RED_LIGHT), ("Medium", AMBER), ("Favourable", GREEN_LIGHT)]:
+    ws.conditional_formatting.add("I2:I2000", FormulaRule(formula=[f'$I2="{sev}"'],
+                                                         fill=PatternFill("solid", fgColor=colr)))
+name("RF_Agreement", "'Red Flags'!$B$2:$B$2000")
+name("RF_Severity", "'Red Flags'!$I$2:$I$2000")
+
+# ================================================================== Recap Matrix
+step("Recap Matrix")
+from openpyxl.worksheet.properties import Outline
+ws = wb.create_sheet("Recap Matrix", 1)
+ws.sheet_view.showGridLines = False
+title(ws, "ISDA / CSA Recap Matrix",
+      "One row per agreement · formulas only – edit Agreements / Terms / Entities · '—' out of scope for sub-type · "
+      "'None (silent)' not in documents · '⚠' needs review · B: Bank | C: Cpty when they differ · '+n' more rows (tiers, guarantors) in Deep Dive · "
+      "[+]/[–] above the columns expand / collapse each group")
+AC = "$B"           # Agreement_ID column on this sheet
+base = [("RICOS (agreement)", 12), ("Agreement_ID", 15), ("Counterparty", 28), ("Sub-type", 9),
+        ("Agreement date", 11), ("Latest amend.", 11)]
+
+
+def st_(a, fid):
+    return f'IFERROR(INDEX(T_Status,MATCH({a}&"|{fid}|Both|1",T_Key,0))&"","")'
+
+
+def ch_(a, fid):
+    return f'IFERROR(INDEX(T_Choice,MATCH({a}&"|{fid}|Both|1",T_Key,0))&"","")'
+
+
+def unconditional(a):
+    G, TY, CP = st_(a, "I_GUARANTOR"), st_(a, "I_TYPE"), st_(a, "I_CAP")
+    return (f'=IF({a}="","",IF(OR({G}="Not elected",{G}="Silent",{G}="Out of scope"),"No guarantee",'
+            f'IF({G}<>"Present","Check",IF({TY}<>"Present","Check",'
+            f'IF({ch_(a, "I_TYPE")}<>"Unconditional & irrevocable","No",'
+            f'IF({CP}="Present","No",IF(AND({CP}<>"Not elected",{CP}<>"Silent"),"Check",'
+            f'IF(OR({ch_(a, "I_PAY_COLL")}="Guarantee of collection",{ch_(a, "I_WAIVER")}="No",'
+            f'{ch_(a, "I_TERMINATION")}="Terminable on notice (existing obligations survive)"),"Yes (caveat)","Yes"))))))))')
+
+
+def ate_count(a):
+    return f'=IF({a}="","",COUNTIFS(T_Agreement,{a},T_Section,"C",T_Status,"Present"))'
+
+
+CALC_AFTER = {"I_CAP": ("Unconditional", unconditional,
+                        "Computed (seq 1 guarantor). Yes = Unconditional & irrevocable AND no cap. "
+                        "Yes (caveat) = also explicit: collection-only, defences not waived, or terminable on notice. "
+                        "No = other type or capped. Check = type / cap missing, not found or illegible. "
+                        "Blank / N/A / silent secondary fields never count as No.")}
+CALC_FIRST = {"ATEs – fund health": ("ATEs present", ate_count,
+                                     "Number of ATE rows with status Present (all ATE fields, incl. Other ATE rows)")}
+
+# columns: (kind, label, payload, mode, group)
+mcols = []
+for grp, items in D.MATRIX_GROUPS:
+    if grp in CALC_FIRST:
+        lab, fn, note = CALC_FIRST[grp]
+        mcols.append(("calc", lab, (fn, note), None, grp))
+    for fid, mode in items:
+        lab = D.FIELD_BY_ID[fid]["matrix"]
+        if mode in ("Cpty", "Bank"):
+            lab += f" ({mode})"
+        mcols.append(("field", lab, fid, mode, grp))
+        if fid in CALC_AFTER:
+            lab2, fn, note = CALC_AFTER[fid]
+            mcols.append(("calc", lab2, (fn, note), None, grp))
+tail = [("To review", 9), ("High flags", 8)]
+HR = 4
+col = 1
+for lab, w in base:
+    ws.cell(row=HR, column=col, value=lab)
+    ws.column_dimensions[L(col)].width = w
+    col += 1
+first_m = col
+for kind, lab, pay, mode, grp in mcols:
+    ws.cell(row=HR, column=col, value=lab)
+    if kind == "field":
+        ws.cell(row=HR, column=col).comment = Comment(f"{pay} – {D.FIELD_BY_ID[pay]['name']}", "tracker")
+    else:
+        ws.cell(row=HR, column=col).comment = Comment(pay[1], "tracker")
+    ws.column_dimensions[L(col)].width = 11 if kind == "calc" else 16
+    col += 1
+for lab, w in tail:
+    ws.cell(row=HR, column=col, value=lab)
+    ws.column_dimensions[L(col)].width = w
+    col += 1
+ncol = col - 1
+for j in range(1, ncol + 1):
+    cell = ws.cell(row=HR, column=j)
+    cell.font = f_hdr
+    cell.fill = fill_hdr_f if (first_m <= j < first_m + len(mcols) and mcols[j - first_m][0] == "calc") else fill_hdr
+    cell.alignment = center
+    cell.border = box
+ws.row_dimensions[HR].height = 42
+
+# group bands (row 3) + outline: first column of each group stays visible, the rest collapse
+ws.sheet_properties.outlinePr = Outline(summaryBelow=True, summaryRight=False)
+j = first_m
+for grp, _ in D.MATRIX_GROUPS:
+    cols_ = [k for k in range(len(mcols)) if mcols[k][4] == grp]
+    gs, ge = first_m + cols_[0], first_m + cols_[-1]
+    ws.cell(row=3, column=gs, value=grp)
+    if ge > gs:
+        ws.merge_cells(start_row=3, start_column=gs, end_row=3, end_column=ge)
+    for k in range(gs, ge + 1):
+        ws.cell(row=3, column=k).fill = fill_mid
+        ws.cell(row=3, column=k).border = box
+        if k > gs:
+            ws.column_dimensions[L(k)].outlineLevel = 1
+    ws.cell(row=3, column=gs).font = f_bold
+    ws.cell(row=3, column=gs).alignment = center
+
+
+def look(rowref, fid, party, rep):
+    v = f'IFERROR(INDEX(T_Display,MATCH({rowref}&"|{fid}|{party}|1",T_Key,0)),"")'
+    if rep:
+        n = f'COUNTIFS(T_Agreement,{rowref},T_FieldID,"{fid}",T_Party,"{party}")'
+        v = f'{v}&IF({n}>1," +"&({n}-1),"")'
+    return v
+
+
+for i in range(MAXAG):
+    r = HR + 1 + i
+    ar = i + 2
+    a = f"{AC}{r}"
+    ws.cell(row=r, column=1, value=f'=IF({a}="","",IFERROR(INDEX(E_RICOS,MATCH({a}&"|1",E_Key,0))&"",""))')
+    ws.cell(row=r, column=2, value=f'=IF(Agreements!A{ar}="","",Agreements!A{ar})')
+    ws.cell(row=r, column=3, value=f'=IF({a}="","",Agreements!B{ar})')
+    ws.cell(row=r, column=4, value=f'=IF({a}="","",Agreements!C{ar})')
+    ws.cell(row=r, column=5, value=f'=IF(OR({a}="",Agreements!F{ar}=""),"",Agreements!F{ar})')
+    ws.cell(row=r, column=6, value=f'=IF(OR({a}="",Agreements!G{ar}=""),"",Agreements!G{ar})')
+    ws.cell(row=r, column=5).number_format = "dd-mmm-yy"
+    ws.cell(row=r, column=6).number_format = "dd-mmm-yy"
+    col = first_m
+    for kind, lab, pay, mode, grp in mcols:
+        if kind == "calc":
+            fx = pay[0](a)
+        else:
+            rep_ = D.FIELD_BY_ID[pay]["repeatable"]
+            if mode == "Each":
+                b, cc = look(a, pay, "Bank", rep_), look(a, pay, "Cpty", rep_)
+                fx = f'=IF({a}="","",IF({b}={cc},{b},"B: "&{b}&" | C: "&{cc}))'
+            else:
+                fx = f'=IF({a}="","",{look(a, pay, mode, rep_)})'
+        ws.cell(row=r, column=col, value=fx)
+        col += 1
+    ws.cell(row=r, column=col, value=(
+        f'=IF({a}="","",COUNTIFS(T_Agreement,{a},T_Status,"Not found")+COUNTIFS(T_Agreement,{a},T_Status,"Illegible")'
+        f'+COUNTIFS(T_Agreement,{a},T_Conf,"Low")+COUNTIFS(T_Agreement,{a},T_Tier,"R",T_Status,""))'))
+    ws.cell(row=r, column=col + 1, value=f'=IF({a}="","",COUNTIFS(RF_Agreement,{a},RF_Severity,"High"))')
+    for j in range(1, ncol + 1):
+        cell = ws.cell(row=r, column=j)
+        cell.font = f_base
+        cell.alignment = Alignment(vertical="top", wrap_text=True)
+        cell.border = box
+        if j >= ncol - 1 or (first_m <= j < first_m + len(mcols) and mcols[j - first_m][0] == "calc"):
+            cell.alignment = Alignment(horizontal="center", vertical="top", wrap_text=True)
+ws.freeze_panes = ws.cell(row=HR + 1, column=4)
+rng = f"A{HR + 1}:{L(ncol)}{HR + MAXAG}"
+mrng = f"{L(first_m)}{HR + 1}:{L(ncol - 2)}{HR + MAXAG}"
+ws.conditional_formatting.add(mrng, FormulaRule(formula=[f'ISNUMBER(SEARCH("⚠",{L(first_m)}{HR + 1}))'],
+                                                fill=PatternFill("solid", fgColor=RED_LIGHT)))
+ws.conditional_formatting.add(mrng, FormulaRule(formula=[f'{L(first_m)}{HR + 1}="—"'],
+                                                font=Font(name=FONT, size=9, color="B0B0B0")))
+ucol = L(first_m + [k for k in range(len(mcols)) if mcols[k][1] == "Unconditional"][0])
+urng = f"{ucol}{HR + 1}:{ucol}{HR + MAXAG}"
+for val, colr in [("Yes", GREEN_MID), ("Yes (caveat)", GREEN_LIGHT), ("No", RED_LIGHT), ("Check", AMBER)]:
+    ws.conditional_formatting.add(urng, FormulaRule(formula=[f'{ucol}{HR + 1}="{val}"'],
+                                                    fill=PatternFill("solid", fgColor=colr)))
+ws.conditional_formatting.add(f"{L(ncol - 1)}{HR + 1}:{L(ncol)}{HR + MAXAG}",
+                              FormulaRule(formula=[f'AND(ISNUMBER({L(ncol - 1)}{HR + 1}),{L(ncol - 1)}{HR + 1}>0)'],
+                                          fill=PatternFill("solid", fgColor=AMBER)))
+ws.conditional_formatting.add(rng, FormulaRule(formula=[f'AND({AC}{HR + 1}<>"",MOD(ROW(),2)=0)'], fill=fill_grey))
+ws.auto_filter.ref = f"A{HR}:{L(ncol)}{HR + MAXAG}"
+
+# ================================================================== Deep Dive
+step("Deep Dive")
+ws = wb.create_sheet("Deep Dive", 2)
+ws.sheet_view.showGridLines = False
+title(ws, "Deep Dive")
+ws["B2"] = "Agreement ▸"
+ws["B2"].font = f_bold
+ws["B2"].alignment = Alignment(horizontal="right")
+first_id = None if EMPTY else EX.AGREEMENTS[0]["Agreement_ID"]
+ws["C2"] = first_id
+ws["C2"].font = Font(name=FONT, size=11, bold=True, color="0000FF")
+ws["C2"].fill = fill_input
+ws["C2"].border = box
+dv = DataValidation(type="list", formula1="=A_ID", allow_blank=True)
+ws.add_data_validation(dv)
+dv.add("C2")
+ws["D2"] = "← pick from the list"
+ws["D2"].font = f_sub
+info = [("Counterparty", '=IFERROR(INDEX(A_Cpty,MATCH($C$2,A_ID,0))&"","")'),
+        ("Sub-type", '=IFERROR(INDEX(A_SubType,MATCH($C$2,A_ID,0))&"","")'),
+        ("Segment", '=IFERROR(INDEX(A_Segment,MATCH($C$2,A_ID,0))&"","")'),
+        ("Agreement date", '=IFERROR(IF(INDEX(A_Date,MATCH($C$2,A_ID,0))="","",INDEX(A_Date,MATCH($C$2,A_ID,0))),"")'),
+        ("Latest amendment", '=IFERROR(IF(INDEX(A_Amend,MATCH($C$2,A_ID,0))="","",INDEX(A_Amend,MATCH($C$2,A_ID,0))),"")')]
+for k, (lab, fx) in enumerate(info):
+    r = 3 + k
+    ws.cell(row=r, column=2, value=lab).font = f_bold
+    ws.cell(row=r, column=2).alignment = Alignment(horizontal="right")
+    ws.cell(row=r, column=3, value=fx).font = f_base
+    ws.cell(row=r, column=3).number_format = "dd-mmm-yyyy"
+    ws.cell(row=r, column=3).alignment = Alignment(horizontal="left")
+SUBT = "$C$4"
+dd_cols = ["Field_ID", "Seq", "Section", "Field", "Tier", "Bank / Both", "Cpty", "Detail", "Status", "Conf.",
+           "Doc", "Clause", "Page", "Note", "Excerpt", "Amended by", "rA", "rB"]
+DH = 9
+header(ws, DH, dd_cols, widths=[16, 5, 5, 34, 5, 26, 26, 50, 14, 8, 16, 14, 6, 40, 35, 18, 5, 5])
+ws.column_dimensions["A"].hidden = False
+ws.column_dimensions["B"].hidden = True
+ws.column_dimensions["Q"].hidden = True
+ws.column_dimensions["R"].hidden = True
+
+
+def joined(nm, r):
+    a_ = f'IF($Q{r}="","",INDEX({nm},$Q{r})&"")'
+    b_ = f'IF($R{r}="","",INDEX({nm},$R{r})&"")'
+    return f'=IF({a_}={b_},{a_},IF({a_}="",{b_},IF({b_}="",{a_},"B: "&{a_}&" | C: "&{b_})))'
+
+
+r = DH + 1
+cur_sec = None
+for f in D.FIELDS:
+    if f["sec"] != cur_sec:
+        cur_sec = f["sec"]
+        ws.cell(row=r, column=3, value=f'{cur_sec} · {D.SECTIONS[cur_sec]}')
+        for j in range(1, len(dd_cols) + 1):
+            ws.cell(row=r, column=j).fill = fill_band
+        ws.cell(row=r, column=3).font = Font(name=FONT, size=10, bold=True, color=GREEN)
+        r += 1
+    for s in (range(1, (6 if "OTHER" in f["id"] else 4)) if f["repeatable"] else [1]):
+        pa = "Both" if f["scope"] == "Both" else "Bank"
+        ws.cell(row=r, column=1, value=f["id"])
+        ws.cell(row=r, column=2, value=s)
+        ws.cell(row=r, column=3, value=f["sec"])
+        ws.cell(row=r, column=4, value=f["name"] + (f" #{s}" if f["repeatable"] else ""))
+        ws.cell(row=r, column=5, value=f'=IF($C$2="","",IFERROR(INDEX(D_Tiers,MATCH($A{r},D_ID,0),MATCH({SUBT},D_TierHdr,0)),""))')
+        ws.cell(row=r, column=17, value=f'=IF($C$2="","",IFERROR(MATCH($C$2&"|"&$A{r}&"|{pa}|"&$B{r},T_Key,0),""))')
+        ws.cell(row=r, column=18, value=(f'=IF($C$2="","",IFERROR(MATCH($C$2&"|"&$A{r}&"|Cpty|"&$B{r},T_Key,0),""))'
+                                         if f["scope"] == "Each" else ""))
+        ws.cell(row=r, column=6, value=f'=IF($Q{r}="","",INDEX(T_Display,$Q{r})&"")')
+        ws.cell(row=r, column=7, value=f'=IF($R{r}="","",INDEX(T_Display,$R{r})&"")')
+        for colno, nm in [(8, "T_Text"), (9, "T_Status"), (10, "T_Conf"), (11, "T_Doc"), (12, "T_Clause"),
+                          (13, "T_Page"), (14, "T_Note"), (15, "T_Excerpt"), (16, "T_Amended")]:
+            ws.cell(row=r, column=colno, value=joined(nm, r))
+        for j in range(1, len(dd_cols) + 1):
+            cell = ws.cell(row=r, column=j)
+            cell.font = f_base
+            cell.alignment = Alignment(vertical="top", wrap_text=j in (4, 6, 7, 8, 14, 15))
+            cell.border = box
+        ws.cell(row=r, column=1).font = Font(name=FONT, size=8, color=GREY)
+        if f["scope"] == "Both":
+            ws.cell(row=r, column=7).fill = fill_grey
+        r += 1
+dd_last = r - 1
+ws.freeze_panes = ws.cell(row=DH + 1, column=5)
+ws.conditional_formatting.add(f"F{DH + 1}:I{dd_last}",
+                              FormulaRule(formula=[f'ISNUMBER(SEARCH("⚠",F{DH + 1}))'],
+                                          fill=PatternFill("solid", fgColor=RED_LIGHT)))
+ws.conditional_formatting.add(f"A{DH + 1}:P{dd_last}",
+                              FormulaRule(formula=[f'$E{DH + 1}="O"'], font=Font(name=FONT, size=9, color="A8A8A8")))
+ws.conditional_formatting.add(f"J{DH + 1}:J{dd_last}",
+                              FormulaRule(formula=[f'ISNUMBER(SEARCH("Low",J{DH + 1}))'],
+                                          fill=PatternFill("solid", fgColor=AMBER)))
+
+# ================================================================== Validation
+step("Validation")
+ws = wb.create_sheet("Validation", 3)
+ws.sheet_view.showGridLines = False
+title(ws, "Validation", "What still needs a human, per agreement. Detail: filter Terms on the Check column (amber rows).")
+vcols = [("Agreement_ID", 15), ("Sub-type", 9), ("Rows", 7), ("Not populated", 10), ("Required not populated", 11),
+         ("Present", 8), ("Not elected", 8), ("Silent", 8), ("Not found", 8), ("Illegible", 8),
+         ("Out of scope", 8), ("Low conf.", 8), ("Rows with issues", 9), ("High flags", 8), ("Verdict", 10)]
+VH = 4
+header(ws, VH, [v[0] for v in vcols], widths=[v[1] for v in vcols], height=36)
+for i in range(MAXAG):
+    r = VH + 1 + i
+    a = f"$A{r}"
+    cnt = lambda crit: f'=IF({a}="","",COUNTIFS(T_Agreement,{a},{crit}))'
+    fx = [f'=IF(Agreements!A{i + 2}="","",Agreements!A{i + 2})',
+          f'=IF({a}="","",Agreements!C{i + 2})',
+          f'=IF({a}="","",COUNTIF(T_Agreement,{a}))',
+          cnt('T_Status,""'),
+          cnt('T_Tier,"R",T_Status,""'),
+          cnt('T_Status,"Present"'), cnt('T_Status,"Not elected"'), cnt('T_Status,"Silent"'),
+          cnt('T_Status,"Not found"'), cnt('T_Status,"Illegible"'), cnt('T_Status,"Out of scope"'),
+          cnt('T_Conf,"Low"'), cnt('T_Check,"?*"'),
+          f'=IF({a}="","",COUNTIFS(RF_Agreement,{a},RF_Severity,"High"))',
+          f'=IF({a}="","",IF(M{r}=0,"Clean","Review"))']
+    for j, v in enumerate(fx, 1):
+        cell = ws.cell(row=r, column=j, value=v)
+        cell.font = f_base
+        cell.border = box
+        if j > 2:
+            cell.alignment = Alignment(horizontal="center")
+ws.conditional_formatting.add(f"O{VH + 1}:O{VH + MAXAG}", FormulaRule(formula=[f'O{VH + 1}="Review"'],
+                                                                      fill=PatternFill("solid", fgColor=AMBER)))
+ws.conditional_formatting.add(f"O{VH + 1}:O{VH + MAXAG}", FormulaRule(formula=[f'O{VH + 1}="Clean"'],
+                                                                      fill=PatternFill("solid", fgColor=GREEN_LIGHT)))
+ws.freeze_panes = f"B{VH + 1}"
+
+# sheet order & tab colours
+order = ["README", "Recap Matrix", "Deep Dive", "Validation", "Agreements", "Entities", "Terms", "Red Flags", "Dictionary", "Lists"]
+wb._sheets = [wb[n] for n in order]
+for n in ("Recap Matrix", "Deep Dive", "Validation"):
+    wb[n].sheet_properties.tabColor = GREY
+for n in ("Agreements", "Entities", "Terms", "Red Flags"):
+    wb[n].sheet_properties.tabColor = GREEN
+wb.active = 1
+wb.save(OUT)
+step(f"saved {OUT}")
