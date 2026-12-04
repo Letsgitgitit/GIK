@@ -593,7 +593,11 @@ def header(ws, row, labels, formula_cols=(), widths=None, height=30):
 
 
 def name(nm, ref):
-    wb.defined_names[nm] = DefinedName(nm, attr_text=ref)
+    dn = DefinedName(nm, attr_text=ref)
+    try:                                   # openpyxl >= 3.1
+        wb.defined_names[nm] = dn
+    except (AttributeError, TypeError):    # openpyxl 3.0.x
+        wb.defined_names.append(dn)
 
 
 def title(ws, text, sub=None):
