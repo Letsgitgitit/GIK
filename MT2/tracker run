@@ -1,9 +1,10 @@
-"""ISDA / CSA Master Tracker - tracker_run.py (v3). Needs Python 3.8+ and openpyxl.
+"""ISDA / CSA Master Tracker - tracker_run.py (v4). Needs Python 3.8+ and openpyxl.
 
 Commands
   python tracker_run.py build <json files and/or folders> [--out tracker.xlsx] [--previous old.xlsx | --no-carry]
                              [--apply-safe-fixes] [--dry-run]
-      Builds the workbook from scratch and loads every agreement found in the JSON files.
+      Builds the workbook from scratch, loads every agreement found in the JSON files and
+      writes the Benchmark sheet (peer positions).
       Folders: every .json / .txt inside. Files with the same agreement_id are merged in file-name
       order; a later file replaces every row of each field it mentions (part 2, top-ups).
       If the output workbook already exists it is backed up and used as --previous: RICOS IDs,
@@ -109,6 +110,7 @@ LISTS = {
     "L_Subro": ["Waived", "Deferred until paid in full", "Retained"],
     "L_GuarTerm": ["Continuing, no termination right", "Terminable on notice (existing obligations survive)",
                    "Fixed expiry", "Other"],
+    "L_RatingOp": ["Below", "At or below"],
     "L_EntityRole": ["Contracting party", "Guarantor", "Investment manager", "General partner",
                      "Credit support provider", "Other"],
 }
@@ -329,15 +331,15 @@ fld("C_FACILITY", "C", "Senior facility repayment / refinancing / acceleration",
     "Determines if the hedge survives a refinancing.", matrix="Facility event")
 fld("C_LENDER_STATUS", "C", "Bank ceases to be lender / hedge counterparty", "Both", "Text,Affected_Party", "", PORTCO,
     ATE_LOOK, ATE_FBF, "", "Loss of secured status if the bank exits the facility.", matrix="Lender status")
-fld("C_RATING_CPTY", "C", "Rating downgrade – counterparty", "Both", "Choice,Text,Affected_Party", "L_Rating", ALL,
+fld("C_RATING_CPTY", "C", "Rating downgrade – counterparty", "Both", "Choice,Operator,Text,Affected_Party", "L_Rating", ALL,
     ATE_LOOK, ATE_FBF,
-    "Choice = trigger level on the S&P / Fitch scale (convert Moody's: Baa3 = BBB-, Ba1 = BB+…); exact wording per agency and any cure in Text.",
+    "Choice = the rating as named in the wording (S&P / Fitch scale; Moody's Baa3 = BBB-), never shifted a notch; Operator = Below ('below BBB-') or At or below ('BBB- or lower'); exact wording, other agencies and cure in Text.",
     "Downgrade protection on the client.", matrix="Rating ATE – Cpty")
 fld("C_SOLVENCY", "C", "Solvency / regulatory capital ratio", "Both", "Pct,Text,Affected_Party", "", REGULATED,
     ATE_LOOK, ATE_FBF, "Ratio level in Pct; ratio name in Text.", "")
-fld("C_RATING_BANK", "C", "Rating downgrade – Bank", "Both", "Choice,Text,Affected_Party", "L_Rating", ALL,
+fld("C_RATING_BANK", "C", "Rating downgrade – Bank", "Both", "Choice,Operator,Text,Affected_Party", "L_Rating", ALL,
     ATE_LOOK, ATE_FBF,
-    "Choice = trigger level on the S&P / Fitch scale (convert Moody's: Baa3 = BBB-); exact wording per agency, cure, ceasing to be rated in Text.",
+    "Choice = the rating as named in the wording (S&P / Fitch scale; Moody's Baa3 = BBB-), never shifted a notch; Operator = Below or At or below; exact wording, other agencies, cure, ceasing to be rated in Text.",
     "Our own downgrade fires across many counterparties at once.", matrix="Rating ATE – Bank")
 fld("C_ILLEG_FM", "C", "Illegality / Force Majeure modifications", "Both", "Text,Affected_Party", "", ALL,
     "Section 5(b)(i)/(ii) and Part 5 (impossibility ATEs)", "Illégalité / force majeure", "", "")
@@ -509,11 +511,119 @@ MATRIX_GROUPS = [
 
 # Fields added or changed in v3 – used for top-up prompts on packs extracted with v2
 TOPUP = {
+    "v4": ["C_RATING_BANK", "C_RATING_CPTY"],
     "v3": ["I_GUARANTOR", "I_TYPE", "I_LIABILITY", "I_PAY_COLL", "I_WAIVER", "I_SUBROGATION", "I_CAP",
            "I_TERMINATION", "I_GOV_LAW", "C_NAV_1M", "C_NAV_3M", "C_NAV_12M", "C_NAV_OTHER", "C_NAV_FLOOR",
            "C_LEVERAGE", "C_WIND_DOWN", "C_ERISA", "C_RATING_BANK", "C_RATING_CPTY",
            "E_THRESHOLD", "E_MTA", "E_IA", "E_RATING_LINKED"],
 }
+
+
+# ======================================================================= benchmark directions (signed off 2026-12-06)
+# Comparison types
+LOWER, HIGHER, RANKED, PB, PW, NONE = "Lower is better", "Higher is better", "Ranked list", \
+    "Having it is better", "Having it is worse", "Not compared"
+
+# fid: dict(type, bank, cpty, compare, order, nav, tier, note)
+#   type   = main comparison for Both-scope fields (or per-party via bank/cpty for Each fields)
+#   level  = second comparison on the value when the field is also a presence test
+R = {}
+
+
+def d(fid, type_=None, *, bank=None, cpty=None, level=None, order=None, nav=False, tier=False, note=""):
+    R[fid] = dict(type=type_, bank=bank, cpty=cpty, level=level, order=order, nav=nav, tier=tier, note=note)
+
+
+NAV_BASIS = "Incl. subs/redemptions (total NAV) > NAV per share > Excl. subs/redemptions (performance)"
+TIER = True
+
+# ---- A identity
+d("A_MULTI_ENTITY", RANKED, order="No > Yes", note="Several entities / several liability fragments recovery.")
+d("A_CSP", None, bank=NONE, cpty=PB, note="Cpty row: having a credit support provider. Detail is in the guarantee block.")
+d("A_LTD_RECOURSE", RANKED, order="No > Yes", note="Limited recourse caps what we can recover.")
+d("A_MASTER_FORM", NONE, note="No clear direction (2002 vs 1992 hybrids) – kept descriptive.")
+d("A_JURIS", NONE, note="Exclusive vs non-exclusive – low weight, kept descriptive.")
+# ---- I guarantee
+d("I_GUARANTOR", PB, note="A guarantor beats none.")
+d("I_TYPE", RANKED, order="Unconditional & irrevocable > Unconditional (revocable) > Conditional > Other > Keepwell / comfort (not a guarantee)")
+d("I_LIABILITY", RANKED, order="Joint and several = Sole guarantor > Several", note="Sole guarantor is liable for the whole, like joint and several.")
+d("I_PAY_COLL", RANKED, order="Guarantee of payment > Guarantee of collection")
+d("I_WAIVER", RANKED, order="Yes > Partial > No")
+d("I_SUBROGATION", RANKED, order="Waived = Deferred until paid in full > Retained")
+d("I_CAP", HIGHER, note="No cap (status Not elected) ranks best; then higher cap. Absolute USD only (vs NAV not meaningful for a cap).")
+d("I_TERMINATION", RANKED, order="Continuing, no termination right > Fixed expiry > Terminable on notice (existing obligations survive)",
+  note="'Other' not ranked.")
+# ---- B EoDs
+d("B_FTP_GRACE", LOWER, note="Only Present rows compared (Silent = printed-form default, excluded).")
+d("B_CROSS_DEFAULT", None, bank=HIGHER, cpty=LOWER, nav=True,
+  note="Cpty row: lower threshold fires earlier; Not elected (no cross default) ranks worst. Amount and % compared separately (like with like: % of NAV vs % of NAV).")
+d("B_CROSS_TYPE", RANKED, order="Cross default > Cross acceleration")
+d("B_CEUM", None, bank=PW, cpty=PB)
+d("B_AET", NONE, note="Jurisdiction-dependent (sometimes wanted for insolvency regimes) – kept descriptive.")
+# ---- C ATEs
+for f in ("C_NAV_1M", "C_NAV_3M", "C_NAV_12M", "C_NAV_OTHER"):
+    d(f, PB, level=LOWER, order=NAV_BASIS,
+      note="Presence first (Silent = no trigger = worst). Then trigger %: smaller fall fires earlier. Basis ranked separately: incl. redemptions fires earlier. 'Other period' compared only with the same period.")
+d("C_NAV_FLOOR", PB, level=HIGHER, nav=True, tier=TIER,
+  note="Higher floor fires earlier. With NAV: floor / current NAV (headroom) – closer to 100% is better for us. Several steps: step for step, else the one that applies.")
+d("C_NAV_REPORTING", PB, level=LOWER, note="Shorter cure for missing NAV is better.")
+d("C_KEY_PERSON", PB, level=LOWER, note="Then shorter replacement window is better.")
+for f in ("C_IM_CHANGE", "C_IMA_TERM", "C_REDEMPTION", "C_FUND_DOCS", "C_REG_STATUS", "C_WIND_DOWN",
+          "C_FUND_TERM", "C_SUBLINE", "C_GP_REMOVAL", "C_CHANGE_CONTROL", "C_FACILITY"):
+    d(f, PB)
+d("C_ERISA", PB, note="Often mutual – low weight.")
+d("C_LEVERAGE", PB, level=LOWER, note="Lower permitted leverage fires earlier.")
+d("C_UNCALLED", PB, level=HIGHER, nav=True, note="Higher minimum uncalled capital fires earlier. % of total commitments compared separately from amounts.")
+d("C_LENDER_STATUS", PB, note="Gives us an exit if we leave the facility.")
+d("C_RATING_CPTY", PB, level=HIGHER, note="Then a higher trigger rating fires earlier (BBB- beats BB+). Ranked on the rating scale; 'below' vs 'at or below' once that dropdown exists.")
+d("C_SOLVENCY", PB, level=HIGHER, note="Higher minimum ratio fires earlier.")
+d("C_RATING_BANK", PW, level=LOWER, note="A trigger on us is worse; if present, a lower trigger rating (fires later) is better.")
+# ---- D close-out
+d("D_CLOSEOUT", NONE, note="Close-out Amount vs Market Quotation – no clear direction.")
+d("D_ATE_SETTLE", RANKED, order="One Affected Party (standard) > Mid-market (two Affected Parties)")
+d("D_TERM_WINDOW", PW, level=HIGHER, note="Silent (no lapse) is best; if present, a longer window is better.")
+d("D_STANDSTILL", PW, level=LOWER, note="If present, a shorter standstill is better.")
+d("D_SETOFF", PB)
+d("D_OET", PB, level=LOWER, note="Earlier break is better – CHECK who holds the option: a Cpty-only break is not better for us (text).")
+d("D_TRANSFER", PW, note="Cpty transfer / orderly-termination rights delay close-out.")
+d("D_SUSP_CAP", PW, level=HIGHER, note="Silent (no cap) is best; if capped, longer is better.")
+d("D_CALC_AGENT", RANKED, order="Bank > Each party > Third party > Cpty")
+# ---- E CSA
+d("E_CSA", PB)
+d("E_DIRECTION", RANKED, order="One-way (Cpty posts) > Two-way > One-way (Bank posts)")
+for f in ("E_THRESHOLD", "E_MTA"):
+    d(f, None, bank=HIGHER, cpty=LOWER, nav=True, tier=TIER,
+      note="Cpty row: lower is better; Bank row: higher is better. Fallback-to-zero on EoD noted but not ranked.")
+d("E_IA", None, bank=LOWER, cpty=HIGHER, nav=True, tier=TIER,
+  note="Row party = poster. Cpty posting more IA is better; amounts and % of notional compared separately.")
+d("E_ELIGIBLE", None, bank=RANKED, cpty=RANKED,
+  order="Cpty row: Cash (single ccy) > Cash (multi ccy) > Cash + govt bonds > Cash + govt + other securities | Bank row: reverse",
+  note="Row party = poster. What we receive: narrower is better; what we post: broader is better.")
+d("E_REHYP", None, bank=RANKED, cpty=RANKED,
+  order="Bank row: Full = Title transfer > Restricted > None | Cpty row: None > Restricted > Full = Title transfer",
+  note="Row party = holder.")
+d("E_CUSTODY", None, bank=NONE, cpty=NONE, note="Kept descriptive (operational).")
+d("E_VAL_AGENT", RANKED, order="Bank > Party making the demand > Other > Cpty")
+d("E_SETTLE", RANKED, order="Same day > Same day (cut-off) > T+1 > T+2")
+d("E_DISPUTE", RANKED, order="Standard > Modified")
+d("E_SPEC_COND", None, bank=PW, cpty=PB, note="Row party = Affected Party.")
+d("E_CURE", LOWER, note="Mutual – shorter cure lets us act faster; low weight.")
+# ---- F secured
+d("F_SECURED", PB)
+d("F_RANKING", RANKED, order="Super senior > Pari passu senior > Senior (behind RCF) > Junior > Unsecured")
+d("F_TERM_RESTRICT", PW)
+# ---- G info
+d("G_FIN_STMTS", LOWER, note="Fewer days after year-end is better.")
+d("G_INTERIM", RANKED, level=LOWER, order="Monthly > Quarterly > Semi-annual > Annual > On request",
+  note="Frequency ranked; then fewer days to deliver.")
+d("G_NOTIFY", PB)
+
+
+# broad peer groups (kept coarse on purpose: small universe)
+PEER_GROUP = {"HF": "Hedge funds", "FI-AM": "Hedge funds", "SP-FUND": "Sponsor funds",
+              "SP-PORTCO": "Corporates", "CORP": "Corporates",
+              "FI-BANK": "Financial institutions", "FI-INS": "Financial institutions"}
+BENCH = R
 '''
 
 SOURCES['build_workbook.py'] = r'''"""Build the ISDA / CSA Master Tracker workbook from dictionary.py (+ example data).
@@ -640,6 +750,9 @@ readme = [
     ("NAV triggers", "Pct = size of fall, Period = lookback, Choice = basis: Excl. subs/redemptions (performance) · Incl. subs/redemptions (total NAV) · NAV per share · Not specified. Displays as '25% 1M (excl. red.)'."),
     ("Guarantees", "One set of I_ fields per guarantor (Seq 1, 2…). Matrix 'Unconditional' is computed on guarantor Seq 1: Yes = Unconditional & irrevocable AND no cap · Yes (caveat) = same, but collection-only, defences not waived or terminable on notice stated explicitly · No = other type or capped · Check = type or cap missing / not found / illegible · No guarantee. Blank, N/A or silent secondary fields never count as No."),
     ("RICOS", "Per entity in Entities!RICOS_ID (yellow until filled). Matrix column A shows Entity Seq 1 = the main contracting party."),
+    ("Rating triggers", "Choice = rating as named in the document (never shifted a notch) + Operator: Below ('below BBB-') or At or below ('BBB- or lower'). Displays as '< BBB-' / '≤ BBB-'."),
+    ("Benchmark", "Rebuilt on every build (Python, static values). One row per agreement × field × party × test: better / same / worse out of N peers and Position = (better + ½ same) / N (1 = best for the bank, 0 = worst). Peer groups: Hedge funds (HF, FI-AM), Sponsor funds (SP-FUND), Corporates (SP-PORTCO, CORP), Financial institutions, plus All. Counts shown for all peers and reviewed-only (Reviewed_On filled). Directions per field: Dictionary Bench_ columns. No built-in 'off-market' cut-off."),
+    ("Financials / FX", "Inputs you maintain, carried over on rebuild. Financials: NAV / net worth per agreement (latest As_of used; NAV preferred over net worth). FX: rate to USD per currency. Without NAV, % of NAV tests are skipped and tiered amounts use the tier that is worst for the bank ('assumed – no NAV')."),
     ("Segment tiers", "Dictionary columns HF … CORP: R = required (search for it), O = not targeted (record only if seen, otherwise status 'Out of scope'). Tier shows per row in Terms."),
     ("ADDING AN AGREEMENT", None),
     ("1", "Add a row in Agreements (Agreement_ID convention: <short name>-<master>-<year>, e.g. C4-ISDA-2024; pick Sub_Type)."),
@@ -709,19 +822,38 @@ ws.freeze_panes = "A2"
 step("Dictionary")
 ws = wb.create_sheet("Dictionary")
 dcols = ["Field_ID", "Section", "Section_Name", "Field", "Scope", "Value_Columns", "List", "Matrix_Label",
-         "Repeatable", "Changed_In", "Look_In_ISDA", "Look_In_FBF", "Guidance", "Why_It_Matters"] + D.SUBTYPE_CODES
+         "Repeatable", "Changed_In", "Look_In_ISDA", "Look_In_FBF", "Guidance",
+         "Bench_Type", "Bench_Bank", "Bench_Cpty", "Bench_Level", "Bench_Order", "Bench_NAV", "Bench_Tier",
+         "Why_It_Matters"] + D.SUBTYPE_CODES
 NBASE = len(dcols) - len(D.SUBTYPE_CODES)
-header(ws, 1, dcols, widths=[18, 8, 20, 36, 8, 30, 14, 16, 10, 10, 50, 28, 60, 40] + [9] * len(D.SUBTYPE_CODES))
-CHANGED = {fid: v for v, ids in getattr(D, "TOPUP", {}).items() for fid in ids}
+header(ws, 1, dcols, widths=[18, 8, 20, 36, 8, 30, 14, 16, 10, 10, 50, 28, 60, 16, 16, 16, 14, 45, 9, 9, 40]
+       + [9] * len(D.SUBTYPE_CODES))
+
+
+def bench_cells(f):
+    x = D.BENCH.get(f["id"], {})
+    t, b, c_ = x.get("type"), x.get("bank"), x.get("cpty")
+    if f["scope"] == "Each":
+        if b is None and c_ is None:
+            b = c_ = t or "Not compared"
+        t = ""
+    else:
+        t = t or "Not compared"
+    return [t, b or "", c_ or "", x.get("level") or "", x.get("order") or "",
+            "Yes" if x.get("nav") else "", "Yes" if x.get("tier") else ""]
+CHANGED = {}
+for v_, ids_ in sorted(getattr(D, "TOPUP", {}).items()):
+    for fid_ in ids_:
+        CHANGED[fid_] = (CHANGED[fid_] + "," + v_) if fid_ in CHANGED else v_
 for i, f in enumerate(D.FIELDS, 2):
     vals = [f["id"], f["sec"], D.SECTIONS[f["sec"]], f["name"], f["scope"], f["cols"], f["list"],
             f["matrix"] or "", "Yes" if f["repeatable"] else "No", CHANGED.get(f["id"], ""),
-            f["look"], f["look_fbf"], f["guide"], f["why"]]
+            f["look"], f["look_fbf"], f["guide"]] + bench_cells(f) + [f["why"]]
     vals += ["R" if s in f["req"] else "O" for s in D.SUBTYPE_CODES]
     for j, v in enumerate(vals, 1):
         c = ws.cell(row=i, column=j, value=v)
         c.font = f_base
-        c.alignment = wrap if j in (4, 6, 11, 12, 13, 14) else Alignment(vertical="top")
+        c.alignment = wrap if j in (4, 6, 11, 12, 13, 18, 21) else Alignment(vertical="top")
         if j > NBASE:
             c.alignment = Alignment(horizontal="center", vertical="top")
             if v == "R":
@@ -781,7 +913,7 @@ name("A_Amend", "Agreements!$G$2:$G$1000")
 step("Terms – assembling rows")
 TCOLS = ["Key", "Agreement_ID", "Section", "Field_ID", "Field", "Party", "Seq", "Tier", "Status",
          "Amount", "Ccy", "Pct", "Period", "Number", "Unit", "Date", "Choice", "Text",
-         "Fallback_Amount", "Fallback_Trigger", "Cond_Metric", "Cond_From", "Cond_To", "Affected_Party",
+         "Fallback_Amount", "Fallback_Trigger", "Cond_Metric", "Cond_From", "Cond_To", "Operator", "Affected_Party",
          "Confidence", "Doc", "Clause", "Page", "Excerpt", "Note", "Amended_By", "Display", "Check", "List"]
 TC = {k: L(i) for i, k in enumerate(TCOLS, 1)}
 FORMULA_COLS = {TCOLS.index(k) + 1 for k in ("Key", "Tier", "Display", "Check", "List")}
@@ -819,7 +951,7 @@ ws = wb.create_sheet("Terms")
 widths = {"Key": 14, "Agreement_ID": 15, "Section": 7, "Field_ID": 17, "Field": 32, "Party": 7, "Seq": 5,
           "Tier": 5, "Status": 11, "Amount": 14, "Ccy": 6, "Pct": 7, "Period": 8, "Number": 8, "Unit": 12,
           "Date": 11, "Choice": 22, "Text": 45, "Fallback_Amount": 11, "Fallback_Trigger": 12,
-          "Cond_Metric": 14, "Cond_From": 14, "Cond_To": 14,
+          "Cond_Metric": 14, "Cond_From": 14, "Cond_To": 14, "Operator": 11,
           "Affected_Party": 9, "Confidence": 10, "Doc": 20, "Clause": 14, "Page": 6, "Excerpt": 35,
           "Note": 40, "Amended_By": 20, "Display": 30, "Check": 30, "List": 12}
 header(ws, 1, TCOLS, formula_cols=FORMULA_COLS, widths=[widths[k] for k in TCOLS])
@@ -830,10 +962,10 @@ def terms_formulas(r):
     key = f'=IF({c["Agreement_ID"]}{r}="","",{c["Agreement_ID"]}{r}&"|"&{c["Field_ID"]}{r}&"|"&{c["Party"]}{r}&"|"&{c["Seq"]}{r})'
     tier = (f'=IFERROR(INDEX(D_Tiers,MATCH({c["Field_ID"]}{r},D_ID,0),'
             f'MATCH(INDEX(A_SubType,MATCH({c["Agreement_ID"]}{r},A_ID,0)),D_TierHdr,0)),"")')
-    J, K, Lc, M, N, O, P, Q, R_, S, T, CM, CF, CT, FID = (f"{c[x]}{r}" for x in
+    J, K, Lc, M, N, O, P, Q, R_, S, T, CM, CF, CT, FID, OP = (f"{c[x]}{r}" for x in
                                          ["Amount", "Ccy", "Pct", "Period", "Number", "Unit", "Date", "Choice",
                                           "Text", "Fallback_Amount", "Fallback_Trigger", "Cond_Metric",
-                                          "Cond_From", "Cond_To", "Field_ID"])
+                                          "Cond_From", "Cond_To", "Field_ID", "Operator"])
     I = f"{c['Status']}{r}"
     B = f"{c['Agreement_ID']}{r}"
     SEC = f"{c['Section']}{r}"
@@ -852,7 +984,8 @@ def terms_formulas(r):
             f'&IF(AND({M}="",{R_}<>"")," "&{short(R_, 40)},""),'
             f'IF(ISNUMBER({N}),IF({SEC}="C","Yes – ","")&{N}&IF({O}<>""," "&{O},""),'
             f'IF(ISNUMBER({P}),TEXT({P},"dd-mmm-yyyy"),'
-            f'IF({Q}<>"",{Q},IF({R_}<>"",{short(R_, 60)},IF({J}<>"",{J}&" (text)","Yes"))))))))')
+            f'IF({Q}<>"",IF({OP}="Below","< ",IF({OP}="At or below","≤ ",""))&{Q},'
+            f'IF({R_}<>"",{short(R_, 60)},IF({J}<>"",{J}&" (text)","Yes"))))))))')
     fb = f'IF({T}<>""," (→ "&IF(ISNUMBER({S}),{ab(S)},"?")&" on "&{T}&")","")'
     cond = (f'IF({CM}<>""," ["&IF({CM}="Net worth / NAV","NW",{CM})'
             f'&IF(ISNUMBER({CF})," ≥"&{ab(CF)},"")&IF(ISNUMBER({CT})," <"&{ab(CT)},"")&"]","")')
@@ -900,7 +1033,7 @@ ws.column_dimensions[c["List"]].hidden = True
 dvs = [("Status", "=L_Status"), ("Party", "=L_Party"), ("Ccy", "=L_Ccy"), ("Period", "=L_Period"),
        ("Unit", "=L_Unit"), ("Fallback_Trigger", "=L_FallbackTrig"), ("Affected_Party", "=L_Affected"),
        ("Confidence", "=L_Confidence"), ("Agreement_ID", "=A_ID"), ("Field_ID", "=D_ID"),
-       ("Cond_Metric", "=L_CondMetric"),
+       ("Cond_Metric", "=L_CondMetric"), ("Operator", "=L_RatingOp"),
        ("Choice", f"=INDIRECT(${c['List']}2)")]
 for k, f1 in dvs:
     dv = DataValidation(type="list", formula1=f1, allow_blank=True)
@@ -955,6 +1088,39 @@ for col_, lst in [("B", "=A_ID"), ("E", "=L_EntityRole"), ("F", "=L_Incorp")]:
 ws.conditional_formatting.add("G2:G5000", FormulaRule(formula=['AND($B2<>"",$G2="")'], fill=fill_input))
 name("E_Key", "Entities!$A$2:$A$5000")
 name("E_RICOS", "Entities!$G$2:$G$5000")
+
+# ================================================================== Financials / FX (inputs you maintain)
+step("Financials / FX")
+ws = wb.create_sheet("Financials")
+fcols = ["Agreement_ID", "Entity_Name", "RICOS_ID", "Metric", "Amount", "Ccy", "As_of", "Source", "Notes"]
+header(ws, 1, fcols, widths=[15, 40, 14, 18, 16, 6, 12, 25, 35])
+for j in range(1, len(fcols) + 1):
+    ws.cell(row=2, column=j).font = f_base
+ws.cell(row=2, column=5).number_format = "#,##0"
+ws.cell(row=2, column=7).number_format = "dd-mmm-yyyy"
+tab = Table(displayName="tblFinancials", ref=f"A1:{L(len(fcols))}2")
+tab.tableStyleInfo = TableStyleInfo(name="TableStyleLight1", showRowStripes=False)
+ws.add_table(tab)
+ws.freeze_panes = "B2"
+for col_, lst in [("A", "=A_ID"), ("D", '"NAV,Net worth,Total commitments,Uncalled commitments"'), ("F", "=L_Ccy")]:
+    dv = DataValidation(type="list", formula1=lst, allow_blank=True)
+    ws.add_data_validation(dv)
+    dv.add(f"{col_}2:{col_}5000")
+dv = DataValidation(type="decimal", operator="greaterThanOrEqual", formula1="0", allow_blank=True)
+ws.add_data_validation(dv)
+dv.add("E2:E5000")
+ws = wb.create_sheet("FX")
+xcols = ["Ccy", "Rate_to_USD", "As_of", "Source"]
+header(ws, 1, xcols, widths=[8, 12, 12, 30])
+ws.cell(row=2, column=1, value="USD").font = f_base
+ws.cell(row=2, column=2, value=1).font = f_base
+ws.cell(row=2, column=4, value="base").font = f_base
+tab = Table(displayName="tblFX", ref="A1:D2")
+tab.tableStyleInfo = TableStyleInfo(name="TableStyleLight1", showRowStripes=False)
+ws.add_table(tab)
+dv = DataValidation(type="list", formula1="=L_Ccy", allow_blank=True)
+ws.add_data_validation(dv)
+dv.add("A2:A200")
 
 # ================================================================== Red Flags
 step("Red Flags")
@@ -1285,11 +1451,12 @@ ws.conditional_formatting.add(f"O{VH + 1}:O{VH + MAXAG}", FormulaRule(formula=[f
 ws.freeze_panes = f"B{VH + 1}"
 
 # sheet order & tab colours
-order = ["README", "Recap Matrix", "Deep Dive", "Validation", "Agreements", "Entities", "Terms", "Red Flags", "Dictionary", "Lists"]
+order = ["README", "Recap Matrix", "Deep Dive", "Validation", "Agreements", "Entities", "Terms", "Red Flags",
+         "Financials", "FX", "Dictionary", "Lists"]
 wb._sheets = [wb[n] for n in order]
 for n in ("Recap Matrix", "Deep Dive", "Validation"):
     wb[n].sheet_properties.tabColor = GREY
-for n in ("Agreements", "Entities", "Terms", "Red Flags"):
+for n in ("Agreements", "Entities", "Terms", "Red Flags", "Financials", "FX"):
     wb[n].sheet_properties.tabColor = GREEN
 wb.active = 1
 wb.save(OUT)
@@ -1317,9 +1484,10 @@ VALUE_KEYS = {          # Dictionary Value_Columns token -> JSON keys
     "Fallback_Trigger": ["fallback_trigger"],
     "Affected_Party": ["affected_party"],
     "Cond": ["cond_metric", "cond_from", "cond_to"],
+    "Operator": ["operator"],
 }
 ALL_VALUE_KEYS = ["amount", "ccy", "pct", "period", "number", "unit", "date", "choice", "text",
-                  "fallback_amount", "fallback_trigger", "cond_metric", "cond_from", "cond_to", "affected_party"]
+                  "fallback_amount", "fallback_trigger", "cond_metric", "cond_from", "cond_to", "operator", "affected_party"]
 EVIDENCE_KEYS = ["confidence", "doc", "clause", "page", "excerpt", "note", "amended_by"]
 
 # JSON key -> Terms column header
@@ -1328,14 +1496,14 @@ JSON_TO_COL = {
     "status": "Status", "amount": "Amount", "ccy": "Ccy", "pct": "Pct", "period": "Period",
     "number": "Number", "unit": "Unit", "date": "Date", "choice": "Choice", "text": "Text",
     "fallback_amount": "Fallback_Amount", "fallback_trigger": "Fallback_Trigger",
-    "cond_metric": "Cond_Metric", "cond_from": "Cond_From", "cond_to": "Cond_To",
+    "cond_metric": "Cond_Metric", "cond_from": "Cond_From", "cond_to": "Cond_To", "operator": "Operator",
     "affected_party": "Affected_Party", "confidence": "Confidence", "doc": "Doc", "clause": "Clause",
     "page": "Page", "excerpt": "Excerpt", "note": "Note", "amended_by": "Amended_By",
 }
 # global list for each value key (field-specific list applies to "choice")
 KEY_LIST = {"ccy": "L_Ccy", "period": "L_Period", "unit": "L_Unit", "fallback_trigger": "L_FallbackTrig",
             "affected_party": "L_Affected", "status": "L_Status", "confidence": "L_Confidence",
-            "cond_metric": "L_CondMetric"}
+            "cond_metric": "L_CondMetric", "operator": "L_RatingOp"}
 
 
 def log(msg):
@@ -1741,7 +1909,7 @@ for t in terms:
     if not st:
         issue("REVIEW", f_id, party, seq, "status", "", "status missing")
     elif st == "Present" and not any(row.get(k) not in (None, "") for k in ALL_VALUE_KEYS
-                                     if k not in ("affected_party", "cond_metric", "cond_from", "cond_to")):
+                                     if k not in ("affected_party", "cond_metric", "cond_from", "cond_to", "operator")):
         issue("REVIEW", f_id, party, seq, "", "", "Present but no value")
     if st in ("Present", "Not elected", "Illegible") and not (row.get("doc") or row.get("clause")):
         issue("REVIEW", f_id, party, seq, "doc/clause", "", "no source reference")
@@ -2309,9 +2477,382 @@ last = start + len(manual) - 1 if manual else max(start - 1, 2)
 ws.tables["tblRedFlags"].ref = f"A1:{L(len(hdr))}{max(last, 2)}"
 log(f"Red Flags: {len(manual)} manual flag(s) carried over")
 
+# --- Financials / FX: copied as they are
+for sheet, tbl in (("Financials", "tblFinancials"), ("FX", "tblFX")):
+    if sheet not in prev.sheetnames or sheet not in new.sheetnames:
+        continue
+    pws, nws = prev[sheet], new[sheet]
+    hdr = [c.value for c in nws[1]]
+    phdr = [c.value for c in pws[1]]
+    data = []
+    for r in range(2, pws.max_row + 1):
+        row = {h: pws.cell(row=r, column=j + 1).value for j, h in enumerate(phdr) if h}
+        if any(v not in (None, "") for v in row.values()):
+            data.append(row)
+    if not data:
+        continue
+    for r in range(2, nws.max_row + 1):
+        for j in range(1, len(hdr) + 1):
+            nws.cell(row=r, column=j).value = None
+    for i, row in enumerate(data):
+        for j, h in enumerate(hdr, 1):
+            c = nws.cell(row=i + 2, column=j, value=row.get(h))
+            src = pws.cell(row=2, column=phdr.index(h) + 1) if h in phdr else nws.cell(row=2, column=j)
+            c.number_format = src.number_format
+    nws.tables[tbl].ref = f"A1:{L(len(hdr))}{len(data) + 1}"
+    log(f"{sheet}: {len(data)} row(s) carried over")
+
 new.calculation.fullCalcOnLoad = True
 new.save(new_path)
 log(f"saved {new_path}")
+'''
+
+SOURCES['benchmark.py'] = r'''"""Benchmark every agreement's terms against its peers and write the Benchmark sheet.
+
+Usage: python benchmark.py tracker.xlsx
+
+Reads Dictionary (Bench_ columns), Agreements, Terms, Financials, FX from the workbook.
+For each agreement x field x party x test it counts how many peers are better / same / worse
+for the bank. It reports positions only: no threshold, no 'off-market' verdict.
+
+Tests
+  Has it           presence (Present = has it; Not elected / Silent = has not)
+  Level tests      USD (applicable tier) · USD tier i of k (only vs peers with k tiers) · % of NAV ·
+                   % · Number (unit) · Rating
+  Ranked           position of the choice in the signed-off order
+  Basis            NAV-trigger basis (incl. / excl. redemptions)
+Rules (signed off): Not elected on a 'lower / higher is better' field = no limit (infinite);
+Silent excluded from level tests; no NAV -> tiered amounts use the tier worst for the bank.
+"""
+import datetime as dt
+import math
+import sys
+
+import openpyxl
+from openpyxl.formatting.rule import ColorScaleRule
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils import get_column_letter as L
+from openpyxl.worksheet.table import Table, TableStyleInfo
+
+LOWER, HIGHER, RANKED, PB, PW = "Lower is better", "Higher is better", "Ranked list", \
+    "Having it is better", "Having it is worse"
+PEER_GROUP = {"HF": "Hedge funds", "FI-AM": "Hedge funds", "SP-FUND": "Sponsor funds",
+              "SP-PORTCO": "Corporates", "CORP": "Corporates",
+              "FI-BANK": "Financial institutions", "FI-INS": "Financial institutions"}
+EPS = 1e-9
+
+
+def log(msg):
+    print(f"[bench] {msg}", flush=True)
+
+
+path = sys.argv[1]
+wb = openpyxl.load_workbook(path)
+
+
+def table(ws):
+    hdr = [c.value for c in ws[1]]
+    out = []
+    for r in ws.iter_rows(min_row=2, values_only=True):
+        d = {h: v for h, v in zip(hdr, r) if h}
+        if any(v not in (None, "") for k, v in d.items() if k not in ("Key",)):
+            out.append(d)
+    return out
+
+
+def num(x):
+    if isinstance(x, bool) or x in (None, ""):
+        return None
+    if isinstance(x, (int, float)):
+        return float(x)
+    try:
+        return float(str(x).replace(",", ""))
+    except ValueError:
+        return None
+
+
+# ---------------------------------------------------------------- reference data
+DICT = {d["Field_ID"]: d for d in table(wb["Dictionary"])}
+lists = {}
+lws = wb["Lists"]
+hdr = [c.value for c in lws[1]]
+for j, nm in enumerate(hdr):
+    if nm and str(nm).startswith("L_"):
+        lists[nm] = [r[j] for r in lws.iter_rows(min_row=2, values_only=True) if j < len(r) and r[j] not in (None, "")]
+SCALE = [x for x in lists.get("L_Rating", []) if x not in ("Ceases to be rated", "Other")]
+
+AG = {a["Agreement_ID"]: a for a in table(wb["Agreements"]) if a.get("Agreement_ID")}
+FX = {"USD": 1.0}
+if "FX" in wb.sheetnames:
+    for r in table(wb["FX"]):
+        if r.get("Ccy") and num(r.get("Rate_to_USD")):
+            FX[r["Ccy"]] = num(r["Rate_to_USD"])
+NAV = {}
+if "Financials" in wb.sheetnames:
+    pref = {"NAV": 0, "Net worth": 1}
+    for r in table(wb["Financials"]):
+        aid, m = r.get("Agreement_ID"), r.get("Metric")
+        amt, ccy = num(r.get("Amount")), r.get("Ccy") or "USD"
+        if not aid or m not in pref or amt is None or ccy not in FX:
+            continue
+        asof = r.get("As_of")
+        key = (pref[m], -(asof.toordinal() if isinstance(asof, (dt.date, dt.datetime)) else 0))
+        if aid not in NAV or key < NAV[aid][0]:
+            NAV[aid] = (key, amt * FX[ccy], m, asof)
+NAV = {k: v[1:] for k, v in NAV.items()}
+
+TERMS = {}
+for t in table(wb["Terms"]):
+    if not t.get("Agreement_ID") or not t.get("Field_ID"):
+        continue
+    TERMS.setdefault((t["Agreement_ID"], t["Field_ID"], t.get("Party")), []).append(t)
+for v in TERMS.values():
+    v.sort(key=lambda r: int(num(r.get("Seq")) or 1))
+log(f"{len(AG)} agreements, {len(DICT)} fields, {len(FX)} FX rates, NAV for {len(NAV)} agreement(s)")
+
+
+def parse_order(order, party):
+    """'A > B = C > D' -> {A:0, B:1, C:1, D:2}; per-party 'Cpty row: … | Bank row: …' / 'reverse'."""
+    if not order:
+        return {}
+    o = order
+    if "|" in order:
+        parts = {}
+        for seg in order.split("|"):
+            seg = seg.strip()
+            for p in ("Cpty", "Bank"):
+                if seg.startswith(f"{p} row:"):
+                    parts[p] = seg[len(p) + 5:].strip()
+        o = parts.get(party, "")
+        if o == "reverse":
+            other = parts["Bank" if party == "Cpty" else "Cpty"]
+            groups = [g for g in other.split(">")][::-1]
+            o = ">".join(groups)
+    ranks = {}
+    for i, grp in enumerate(o.split(">")):
+        for v in grp.split("="):
+            if v.strip():
+                ranks[v.strip()] = i
+    return ranks
+
+
+def fmt_amt(x):
+    if x is None:
+        return ""
+    if math.isinf(x):
+        return "no limit"
+    for div, suf in ((1e9, "bn"), (1e6, "m")):
+        if abs(x) >= div:
+            return f"{x / div:,.2f}".rstrip("0").rstrip(".") + suf
+    return f"{x:,.0f}"
+
+
+# ---------------------------------------------------------------- profiles
+def profile(aid, fid, party):
+    """Return {test_key: (score, value_text, basis, direction_text)}; higher score = better for the bank."""
+    d = DICT[fid]
+    scope = d.get("Scope")
+    dirn = (d.get("Bench_Bank") if party == "Bank" else d.get("Bench_Cpty")) if scope == "Each" else d.get("Bench_Type")
+    level = d.get("Bench_Level") or None
+    order = d.get("Bench_Order") or ""
+    if not dirn or dirn == "Not compared":
+        return {}
+    rows = TERMS.get((aid, fid, party), [])
+    if not rows:
+        return {}
+    st1 = rows[0].get("Status")
+    out = {}
+
+    def add(key, score, text, basis, dtext):
+        out[key] = (score, text, basis, dtext)
+
+    if dirn in (PB, PW):
+        if st1 in ("Present", "Not elected", "Silent"):
+            has = 1 if st1 == "Present" else 0
+            add("Has it", has if dirn == PB else -has, "Yes" if has else "No", "", dirn)
+        if st1 != "Present":
+            return out
+        lvl_dir = level
+    elif dirn in (LOWER, HIGHER):
+        lvl_dir = dirn
+    elif dirn == RANKED:
+        if st1 == "Present":
+            ranks = parse_order(order, party)
+            ch = rows[0].get("Choice")
+            if ch in ranks:
+                add("Ranked", -ranks[ch], ch, "", "Ranked: " + order[:80])
+        lvl_dir = level
+        order = ""          # order already used for the ranked test
+    else:
+        return out
+
+    # NAV basis (ranked choice on presence fields, e.g. NAV triggers)
+    if dirn in (PB, PW) and order and st1 == "Present":
+        ranks = parse_order(order, party)
+        ch = rows[0].get("Choice")
+        if ch in ranks:
+            add("Basis", -ranks[ch], ch, "", "Ranked: " + order[:80])
+
+    if not lvl_dir:
+        return out
+    sign = 1 if lvl_dir == HIGHER else -1
+    present = [r for r in rows if r.get("Status") == "Present"]
+
+    # 'Not elected' on a pure lower/higher field = no limit
+    if dirn in (LOWER, HIGHER) and st1 == "Not elected":
+        for k in ("USD (applicable tier)", "%"):
+            add(k, sign * math.inf, "no limit (not elected)", "", lvl_dir)
+        return out
+    if not present:
+        return out
+
+    # rating
+    if fid.startswith("C_RATING"):
+        ch, op = present[0].get("Choice"), present[0].get("Operator")
+        if ch in SCALE:
+            fires = (len(SCALE) - SCALE.index(ch)) + (0.5 if op == "At or below" else 0)
+            sym = {"Below": "< ", "At or below": "≤ "}.get(op, "")
+            add("Rating", sign * fires, sym + ch, "higher score = fires earlier", lvl_dir)
+        return out
+
+    # amounts (tiers)
+    tiers = []
+    for r in present:
+        a, ccy = num(r.get("Amount")), r.get("Ccy") or "USD"
+        if a is None:
+            continue
+        rate = FX.get(ccy)
+        tiers.append(dict(usd=a * rate if rate else None, ccy=ccy, raw=a, metric=r.get("Cond_Metric"),
+                          lo=num(r.get("Cond_From")), hi=num(r.get("Cond_To")), rate=rate))
+    if tiers:
+        nav = NAV.get(aid)
+        k = len(tiers)
+        if all(t["usd"] is not None for t in tiers):
+            if k > 1:
+                for i, t in enumerate(tiers, 1):
+                    add(f"USD tier {i} of {k}", sign * t["usd"], f"{fmt_amt(t['raw'])} {t['ccy']}", "tier for tier", lvl_dir)
+            # applicable tier
+            chosen, basis = None, ""
+            if k == 1:
+                chosen, basis = tiers[0], "single value"
+            elif nav:
+                for t in tiers:
+                    if t["metric"] == "Net worth / NAV":
+                        lo = t["lo"] * t["rate"] if t["lo"] is not None else None
+                        hi = t["hi"] * t["rate"] if t["hi"] is not None else None
+                        if (lo is None or nav[0] >= lo) and (hi is None or nav[0] < hi):
+                            chosen, basis = t, f"applicable tier ({nav[1]} {nav[2]:%d-%b-%y})" \
+                                if isinstance(nav[2], (dt.date, dt.datetime)) else f"applicable tier ({nav[1]})"
+                            break
+            if chosen is None:
+                worst = min(tiers, key=lambda t: sign * t["usd"])
+                chosen, basis = worst, "assumed – no NAV (worst tier for bank)" if k > 1 else "single value"
+            add("USD (applicable tier)", sign * chosen["usd"], f"{fmt_amt(chosen['raw'])} {chosen['ccy']}", basis, lvl_dir)
+            if d.get("Bench_NAV") == "Yes" and nav and nav[0]:
+                add("% of NAV (applicable tier)", sign * chosen["usd"] / nav[0], f"{chosen['usd'] / nav[0]:.2%}",
+                    f"{basis}; {nav[1]} USD {fmt_amt(nav[0])}", lvl_dir)
+        else:
+            add("USD (applicable tier)", None, f"{fmt_amt(tiers[0]['raw'])} {tiers[0]['ccy']}", "no FX rate – not compared", lvl_dir)
+
+    # percentages
+    p = num(present[0].get("Pct"))
+    if p is not None:
+        per = present[0].get("Period") or ""
+        key = f"% ({per})" if fid == "C_NAV_OTHER" and per else "%"
+        add(key, sign * p, f"{p:.0%}" + (f" {per}" if per else ""), "", lvl_dir)
+    # numbers (only same unit compared)
+    n = num(present[0].get("Number"))
+    if n is not None:
+        unit = present[0].get("Unit") or ""
+        add(f"Number ({unit})" if unit else "Number", sign * n, f"{n:g} {unit}".strip(), "", lvl_dir)
+    return out
+
+
+# ---------------------------------------------------------------- compare
+ids = sorted(AG)
+fields = [f for f in DICT if (DICT[f].get("Bench_Type") or DICT[f].get("Bench_Bank") or DICT[f].get("Bench_Cpty"))]
+PROF = {}
+for aid in ids:
+    for fid in fields:
+        for party in (("Bank", "Cpty") if DICT[fid].get("Scope") == "Each" else ("Both",)):
+            pr = profile(aid, fid, party)
+            if pr:
+                PROF[(aid, fid, party)] = pr
+log(f"{len(PROF)} agreement × field × party profiles")
+
+reviewed = {aid for aid, a in AG.items() if a.get("Reviewed_On") not in (None, "")}
+rows_out = []
+for (aid, fid, party), pr in PROF.items():
+    st = AG[aid].get("Sub_Type")
+    grp = PEER_GROUP.get(st, "Other")
+    for gname in (grp, "All"):
+        peers = [p for p in ids if p != aid and (gname == "All" or PEER_GROUP.get(AG[p].get("Sub_Type")) == gname)]
+        for test, (score, text, basis, dtext) in pr.items():
+            cnt = {"all": [0, 0, 0], "rev": [0, 0, 0]}
+            if score is not None:
+                for p in peers:
+                    other = PROF.get((p, fid, party), {}).get(test)
+                    if not other or other[0] is None:
+                        continue
+                    o = other[0]
+                    if math.isinf(score) and math.isinf(o) and (score > 0) == (o > 0):
+                        res = 1
+                    elif score > o + EPS:
+                        res = 0
+                    elif score < o - EPS:
+                        res = 2
+                    else:
+                        res = 1
+                    cnt["all"][res] += 1
+                    if p in reviewed:
+                        cnt["rev"][res] += 1
+            b, s, w = cnt["all"]
+            br, sr, wr = cnt["rev"]
+            n, nr = b + s + w, br + sr + wr
+            rows_out.append([aid, AG[aid].get("Counterparty"), st, gname, DICT[fid].get("Section"), fid,
+                             DICT[fid].get("Field"), party, test, text, basis, dtext,
+                             n, b, s, w, (b + 0.5 * s) / n if n else None,
+                             nr, br, sr, wr, (br + 0.5 * sr) / nr if nr else None])
+order_f = {f: i for i, f in enumerate(DICT)}
+rows_out.sort(key=lambda r: (r[0], 0 if r[3] != "All" else 1, order_f.get(r[5], 999), r[7], r[8]))
+log(f"{len(rows_out)} benchmark rows")
+
+# ---------------------------------------------------------------- write sheet
+if "Benchmark" in wb.sheetnames:
+    del wb["Benchmark"]
+ws = wb.create_sheet("Benchmark", 3)
+cols = ["Agreement_ID", "Counterparty", "Sub_Type", "Peer_Group", "Section", "Field_ID", "Field", "Party", "Test",
+        "Value", "Basis", "Direction", "N", "Better", "Same", "Worse", "Position",
+        "N_Reviewed", "Better_Rev", "Same_Rev", "Worse_Rev", "Position_Rev"]
+widths = [15, 28, 9, 12, 7, 17, 30, 6, 20, 22, 30, 22, 5, 7, 6, 7, 9, 9, 9, 8, 9, 10]
+hfont = Font(name="Arial", size=9, bold=True, color="FFFFFF")
+for j, (h, w) in enumerate(zip(cols, widths), 1):
+    c = ws.cell(row=1, column=j, value=h)
+    c.font = hfont
+    c.fill = PatternFill("solid", fgColor="006A4E" if j < 18 else "6B7B73")
+    c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    ws.column_dimensions[L(j)].width = w
+ws.row_dimensions[1].height = 30
+base = Font(name="Arial", size=9)
+for i, r in enumerate(rows_out, 2):
+    for j, v in enumerate(r, 1):
+        c = ws.cell(row=i, column=j, value=v)
+        c.font = base
+    ws.cell(row=i, column=17).number_format = "0%"
+    ws.cell(row=i, column=22).number_format = "0%"
+last = max(len(rows_out) + 1, 2)
+tab = Table(displayName="tblBenchmark", ref=f"A1:{L(len(cols))}{last}")
+tab.tableStyleInfo = TableStyleInfo(name="TableStyleLight1", showRowStripes=False)
+ws.add_table(tab)
+for col in ("Q", "V"):
+    ws.conditional_formatting.add(f"{col}2:{col}{last}", ColorScaleRule(
+        start_type="num", start_value=0, start_color="F8D7DA", mid_type="num", mid_value=0.5,
+        mid_color="FFFFFF", end_type="num", end_value=1, end_color="BFD9CB"))
+ws.freeze_panes = "J2"
+ws.sheet_properties.tabColor = "6B7B73"
+wb.calculation.fullCalcOnLoad = True
+wb.save(path)
+log(f"Benchmark sheet written ({len(rows_out)} rows) – {path}")
 '''
 
 SOURCES['EXTRACTION_RULES.md'] = r'''## ROLE
@@ -2351,6 +2892,7 @@ List every legal entity in `agreement.entities`: the contracting counterparty en
 - `fallback_amount` + `fallback_trigger`: when an amount changes on an event (e.g. MTA drops to `0` on `"EoD or TE"`).
 - `affected_party`: for ATEs – Bank, Cpty, Both or Either.
 - `cond_metric`, `cond_from`, `cond_to`: for tiered amounts only (see TIERS).
+- `operator`: rating triggers only (see RATING TRIGGERS).
 - Only fill the value keys present in that row of the skeleton. Leave the rest `null`.
 
 ## NAV TRIGGERS
@@ -2362,7 +2904,7 @@ List every legal entity in `agreement.entities`: the contracting counterparty en
 When an amount depends on the counterparty's net worth / NAV, rating, uncalled commitments or leverage, give one row per tier with the same field and party, `seq` 1 = highest tier (largest net worth, best rating). For each tier: `amount` + `ccy`, `cond_metric` (Net worth / NAV, Rating, Uncalled commitments, Leverage, Other), `cond_from` (lower bound, inclusive) and / or `cond_to` (upper bound, exclusive) as plain numbers in the same currency. Rating tiers: rating band in `text`, bounds null. Do not decide which tier applies today.
 
 ## RATING TRIGGERS
-`choice` = trigger level on the S&P / Fitch scale; convert Moody's (Aaa=AAA, Aa1=AA+ … Baa3=BBB-, Ba1=BB+ …). Put the exact wording for each agency, the cure period and any "ceases to be rated" limb in `text`. Rating ATEs on the bank go in "Rating downgrade – Bank", on the counterparty in "Rating downgrade – counterparty".
+`choice` = the rating exactly as named in the trigger wording, converted to the S&P / Fitch scale if needed (Moody's Aaa=AAA, Aa1=AA+ … Baa3=BBB-, Ba1=BB+ …). NEVER shift it by a notch: "below BBB-" → BBB-; "BBB- or lower" → BBB-; "below investment grade" → BBB-. `operator` = "Below" for "below / lower than X", "At or below" for "X or lower / at or below X". Start `text` with the exact comparison words from the document, then the other agencies, the cure period and any "ceases to be rated" limb. Rating ATEs on the bank go in "Rating downgrade – Bank", on the counterparty in "Rating downgrade – counterparty".
 
 ## GUARANTEES
 - The guarantee is usually a separate document in the pack. One set of guarantee fields per guarantor: seq 1 for the first guarantor, seq 2 for the second, same seq across all guarantee fields.
@@ -2514,6 +3056,9 @@ def cmd_build(args):
     paths = [a for a in args if not a.startswith("--")]
     files = []
     for p in paths:
+        if not os.path.exists(p):
+            print(f"[run] NOT FOUND: {p} (run from the folder that contains it, or give the full path)", flush=True)
+            continue
         if os.path.isdir(p):
             files += [os.path.join(p, f) for f in os.listdir(p) if f.lower().endswith((".json", ".txt"))]
         else:
@@ -2554,6 +3099,8 @@ def cmd_build(args):
             failed.append(aid)
     if previous and not no_carry and "--dry-run" not in flags:
         _run(tmp, "carry_over.py", [previous, out])
+    if "--dry-run" not in flags:
+        _run(tmp, "benchmark.py", [out])
     if failed:
         print(f"[run] NOT loaded: {', '.join(failed)}", flush=True)
     print(f"[run] done - {'dry run, nothing saved' if '--dry-run' in flags else out}", flush=True)
