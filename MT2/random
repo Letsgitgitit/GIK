@@ -24,6 +24,12 @@ tmpl = norm(ws.cell(row=2, column=col).value, 2)
 diff = [r for r in range(2, ws.max_row + 1)
         if ws.cell(row=r, column=col).data_type == "f" and norm(ws.cell(row=r, column=col).value, r) != tmpl]
 out.append(f"Display formulas differing from row 2: {len(diff)} {diff[:10]}")
+for r in diff[:3]:
+    x, y = tmpl, norm(ws.cell(row=r, column=col).value, r)
+    i = next((k for k in range(min(len(x), len(y))) if x[k] != y[k]), min(len(x), len(y)))
+    out.append(f"  row {r}: lengths row2={len(x)} this={len(y)}; first difference at char {i}")
+    out.append(f"    row 2   : ...{x[max(0, i - 40):i + 40]!r}")
+    out.append(f"    row {r}: ...{y[max(0, i - 40):i + 40]!r}")
 
 # 2) unusual characters in this row's text cells
 for name in ("Text", "Choice", "Note", "Excerpt", "Agreement_ID", "Field_ID", "Doc", "Clause"):
@@ -40,6 +46,3 @@ with open("xlcheck2.txt", "w", encoding="utf-8") as fh:
     fh.write("\n".join(out) + "\n")
 print("\n".join(o[:300] for o in out[:-2]))
 print("full detail: xlcheck2.txt")
-
-
-python xlcheck2.py ISDA_CSA_Master_Tracker.xlsx 1263
