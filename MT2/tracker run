@@ -752,6 +752,7 @@ readme = [
     ("RICOS", "Per entity in Entities!RICOS_ID (yellow until filled). Matrix column A shows Entity Seq 1 = the main contracting party."),
     ("Rating triggers", "Choice = rating as named in the document (never shifted a notch) + Operator: Below ('below BBB-') or At or below ('BBB- or lower'). Displays as '< BBB-' / '≤ BBB-'."),
     ("Benchmark", "Rebuilt on every build (Python, static values). One row per agreement × field × party × test: better / same / worse out of N peers and Position = (better + ½ same) / N (1 = best for the bank, 0 = worst). Peer groups: Hedge funds (HF, FI-AM), Sponsor funds (SP-FUND), Corporates (SP-PORTCO, CORP), Financial institutions, plus All. Counts shown for all peers and reviewed-only (Reviewed_On filled). Directions per field: Dictionary Bench_ columns. No built-in 'off-market' cut-off."),
+    ("Peer rank / score", "Benchmark Summary sheet: one row per agreement, ranked within its peer group. Score = weighted average of the agreement's field positions (each field = average of its tests, own peer group, fields with no comparable peer skipped); weights on the Bench Weights sheet (default 1, kept on rebuild). Worst / Best_In_Group = fields where it is worse / better than every comparable peer. Matrix shows 'Peer rank' (e.g. 2 of 7) and 'Peer score'."),
     ("Financials / FX", "Inputs you maintain, carried over on rebuild. Financials: NAV / net worth per agreement (latest As_of used; NAV preferred over net worth). FX: rate to USD per currency. Without NAV, % of NAV tests are skipped and tiered amounts use the tier that is worst for the bank ('assumed – no NAV')."),
     ("Segment tiers", "Dictionary columns HF … CORP: R = required (search for it), O = not targeted (record only if seen, otherwise status 'Out of scope'). Tier shows per row in Terms."),
     ("ADDING AN AGREEMENT", None),
@@ -989,7 +990,7 @@ def terms_formulas(r):
     fb = f'IF({T}<>""," (→ "&IF(ISNUMBER({S}),{ab(S)},"?")&" on "&{T}&")","")'
     cond = (f'IF({CM}<>""," ["&IF({CM}="Net worth / NAV","NW",{CM})'
             f'&IF(ISNUMBER({CF})," ≥"&{ab(CF)},"")&IF(ISNUMBER({CT})," <"&{ab(CT)},"")&"]","")')
-    disp = (f'=IF(OR({B}="",{I}=""),"",IF({I}="Present",{core}&{fb}&{cond},IF({I}="Not elected","No",'
+    disp = (f'=IF(OR({B}="",{I}=""),"",IF({I}="Present",{core}&{fb}&{cond},IF({I}="Not elected",IF({FID}="I_CAP","Unlimited","No"),'
             f'IF({I}="Silent","None (silent)",IF({I}="Out of scope","—","⚠ "&{I})))))')
     H, V, W, X, AE = (f"{c[x]}{r}" for x in ["Tier", "Confidence", "Doc", "Clause", "List"])
     chk = (f'=IF({B}="","",IF({I}="","Not populated; ",'
@@ -1122,6 +1123,43 @@ dv = DataValidation(type="list", formula1="=L_Ccy", allow_blank=True)
 ws.add_data_validation(dv)
 dv.add("A2:A200")
 
+# ================================================================== Bench Weights (input you maintain) + Summary placeholder
+step("Bench Weights / Benchmark Summary")
+ws = wb.create_sheet("Bench Weights")
+wcols = ["Field_ID", "Section", "Field", "Weight", "Notes"]
+header(ws, 1, wcols, widths=[18, 22, 40, 9, 50])
+r = 2
+for f in D.FIELDS:
+    cells = bench_cells(f)
+    if all(v in ("", "Not compared") for v in cells[:3]):
+        continue
+    for j, v in enumerate([f["id"], D.SECTIONS[f["sec"]], f["name"], 1, None], 1):
+        c = ws.cell(row=r, column=j, value=v)
+        c.font = f_base
+    ws.cell(row=r, column=4).fill = fill_input
+    r += 1
+tab = Table(displayName="tblBenchWeights", ref=f"A1:E{max(r - 1, 2)}")
+tab.tableStyleInfo = TableStyleInfo(name="TableStyleLight1", showRowStripes=False)
+ws.add_table(tab)
+dv = DataValidation(type="decimal", operator="between", formula1="0", formula2="10", allow_blank=True)
+dv.error = "0 = ignore the field in the score; 1 = normal; higher = more important"
+ws.add_data_validation(dv)
+dv.add(f"D2:D{max(r - 1, 2)}")
+ws.freeze_panes = "D2"
+ws["G1"] = "Weight per field in the Peer score: 0 = ignore, 1 = normal (default), e.g. 3 = key stress term. Kept on every rebuild."
+ws["G1"].font = f_sub
+
+ws = wb.create_sheet("Benchmark Summary")
+scols = ["Peer_Group", "Rank", "Of", "Agreement_ID", "Counterparty", "Sub_Type", "Score", "Fields_Compared",
+         "Worst_In_Group", "Best_In_Group"]
+header(ws, 1, scols, widths=[20, 6, 5, 15, 30, 9, 8, 9, 9, 9])
+ws["A2"] = "(filled by the benchmark step of each build)"
+ws["A2"].font = f_sub
+name("S_ID", "'Benchmark Summary'!$D$2:$D$1000")
+name("S_Rank", "'Benchmark Summary'!$B$2:$B$1000")
+name("S_Of", "'Benchmark Summary'!$C$2:$C$1000")
+name("S_Score", "'Benchmark Summary'!$G$2:$G$1000")
+
 # ================================================================== Red Flags
 step("Red Flags")
 ws = wb.create_sheet("Red Flags")
@@ -1213,7 +1251,7 @@ for grp, items in D.MATRIX_GROUPS:
         if fid in CALC_AFTER:
             lab2, fn, note = CALC_AFTER[fid]
             mcols.append(("calc", lab2, (fn, note), None, grp))
-tail = [("To review", 9), ("High flags", 8)]
+tail = [("Peer rank", 9), ("Peer score", 8), ("To review", 9), ("High flags", 8)]
 HR = 4
 col = 1
 for lab, w in base:
@@ -1293,20 +1331,29 @@ for i in range(MAXAG):
                 fx = f'=IF({a}="","",{look(a, pay, mode, rep_)})'
         ws.cell(row=r, column=col, value=fx)
         col += 1
-    ws.cell(row=r, column=col, value=(
+    ws.cell(row=r, column=col, value=f'=IF({a}="","",IFERROR(IF(INDEX(S_Rank,MATCH({a},S_ID,0))="","no peers",INDEX(S_Rank,MATCH({a},S_ID,0))&" of "&INDEX(S_Of,MATCH({a},S_ID,0))),""))')
+    ws.cell(row=r, column=col + 1, value=f'=IF({a}="","",IFERROR(IF(INDEX(S_Score,MATCH({a},S_ID,0))="","",INDEX(S_Score,MATCH({a},S_ID,0))*1),""))')
+    ws.cell(row=r, column=col + 1).number_format = "0%"
+    ws.cell(row=r, column=col + 2, value=(
         f'=IF({a}="","",COUNTIFS(T_Agreement,{a},T_Status,"Not found")+COUNTIFS(T_Agreement,{a},T_Status,"Illegible")'
         f'+COUNTIFS(T_Agreement,{a},T_Conf,"Low")+COUNTIFS(T_Agreement,{a},T_Tier,"R",T_Status,""))'))
-    ws.cell(row=r, column=col + 1, value=f'=IF({a}="","",COUNTIFS(RF_Agreement,{a},RF_Severity,"High"))')
+    ws.cell(row=r, column=col + 3, value=f'=IF({a}="","",COUNTIFS(RF_Agreement,{a},RF_Severity,"High"))')
     for j in range(1, ncol + 1):
         cell = ws.cell(row=r, column=j)
         cell.font = f_base
         cell.alignment = Alignment(vertical="top", wrap_text=True)
         cell.border = box
-        if j >= ncol - 1 or (first_m <= j < first_m + len(mcols) and mcols[j - first_m][0] == "calc"):
+        if j >= ncol - 3 or (first_m <= j < first_m + len(mcols) and mcols[j - first_m][0] == "calc"):
             cell.alignment = Alignment(horizontal="center", vertical="top", wrap_text=True)
 ws.freeze_panes = ws.cell(row=HR + 1, column=4)
 rng = f"A{HR + 1}:{L(ncol)}{HR + MAXAG}"
-mrng = f"{L(first_m)}{HR + 1}:{L(ncol - 2)}{HR + MAXAG}"
+mrng = f"{L(first_m)}{HR + 1}:{L(ncol - 4)}{HR + MAXAG}"
+from openpyxl.formatting.rule import ColorScaleRule
+ws.conditional_formatting.add(f"{L(ncol - 2)}{HR + 1}:{L(ncol - 2)}{HR + MAXAG}", ColorScaleRule(
+    start_type="num", start_value=0, start_color="F8D7DA", mid_type="num", mid_value=0.5, mid_color="FFFFFF",
+    end_type="num", end_value=1, end_color="BFD9CB"))
+ws.cell(row=HR, column=ncol - 3).comment = Comment("Rank within the peer group (1 = best terms for the bank), from the Benchmark Summary sheet.", "tracker")
+ws.cell(row=HR, column=ncol - 2).comment = Comment("Weighted average peer position across compared fields (1 = best for the bank, 0 = worst). Weights: Bench Weights sheet.", "tracker")
 ws.conditional_formatting.add(mrng, FormulaRule(formula=[f'ISNUMBER(SEARCH("⚠",{L(first_m)}{HR + 1}))'],
                                                 fill=PatternFill("solid", fgColor=RED_LIGHT)))
 ws.conditional_formatting.add(mrng, FormulaRule(formula=[f'{L(first_m)}{HR + 1}="—"'],
@@ -1451,12 +1498,12 @@ ws.conditional_formatting.add(f"O{VH + 1}:O{VH + MAXAG}", FormulaRule(formula=[f
 ws.freeze_panes = f"B{VH + 1}"
 
 # sheet order & tab colours
-order = ["README", "Recap Matrix", "Deep Dive", "Validation", "Agreements", "Entities", "Terms", "Red Flags",
-         "Financials", "FX", "Dictionary", "Lists"]
+order = ["README", "Recap Matrix", "Deep Dive", "Benchmark Summary", "Validation", "Agreements", "Entities",
+         "Terms", "Red Flags", "Financials", "FX", "Bench Weights", "Dictionary", "Lists"]
 wb._sheets = [wb[n] for n in order]
 for n in ("Recap Matrix", "Deep Dive", "Validation"):
     wb[n].sheet_properties.tabColor = GREY
-for n in ("Agreements", "Entities", "Terms", "Red Flags", "Financials", "FX"):
+for n in ("Agreements", "Entities", "Terms", "Red Flags", "Financials", "FX", "Bench Weights"):
     wb[n].sheet_properties.tabColor = GREEN
 wb.active = 1
 wb.save(OUT)
@@ -2366,6 +2413,11 @@ The attached file is the full document pack for this agreement. Follow the rules
 {skeleton_txt}
 ```
 """
+json_name = f"{a.id}_topup.json" if only is not None else (f"{a.id}.json" if a.part != "2" else f"{a.id}_part2.json")
+prompt += f"""
+## FINAL STEP – REQUIRED
+Create a downloadable file named {json_name} containing exactly the filled JSON (UTF-8, no text before or after it). Do not summarise or describe the result instead of producing the file. If the output is too long for one file, stop after a complete row, close the JSON properly and say <<<CONTINUES>>>.
+"""
 out = a.out or (f"prompt_{a.id}_{a.subtype}_topup.txt" if only is not None
                 else f"prompt_{a.id}_{a.subtype}_part{a.part}.txt")
 with open(out, "w", encoding="utf-8") as fh:
@@ -2396,8 +2448,27 @@ def log(msg):
 
 
 prev_path, new_path = sys.argv[1], sys.argv[2]
-prev = openpyxl.load_workbook(prev_path)
+# read-only + values only: skips pivot tables, charts and other objects added by hand in Excel
+# (older openpyxl versions cannot parse some pivot formats)
+prev = openpyxl.load_workbook(prev_path, read_only=True, data_only=True)
 new = openpyxl.load_workbook(new_path)
+
+
+def prev_table(name):
+    """[(row_no, {header: value})] from the previous workbook, values only."""
+    if name not in prev.sheetnames:
+        return [], []
+    it = prev[name].iter_rows(values_only=True)
+    try:
+        hdr = list(next(it))
+    except StopIteration:
+        return [], []
+    out = []
+    for i, r in enumerate(it, 2):
+        d = {h: v for h, v in zip(hdr, r) if h}
+        if any(v not in (None, "") for k, v in d.items() if k != "Key"):
+            out.append((i, d))
+    return hdr, out
 
 
 def rows(ws):
@@ -2416,7 +2487,7 @@ def norm(x):
 
 # --- Entities
 if "Entities" in prev.sheetnames and "Entities" in new.sheetnames:
-    _, prow = rows(prev["Entities"])
+    _, prow = prev_table("Entities")
     keep = {(d["Agreement_ID"], norm(d.get("Entity_Name"))): d for _, d in prow
             if d.get("RICOS_ID") not in (None, "") or d.get("Notes") not in (None, "")}
     ws = new["Entities"]
@@ -2435,7 +2506,7 @@ if "Entities" in prev.sheetnames and "Entities" in new.sheetnames:
         log(f"  NOT matched (entity renamed or removed) – re-enter by hand: {k[0]} · {keep[k].get('Entity_Name')} · RICOS {keep[k].get('RICOS_ID')}")
 
 # --- Agreements review columns
-_, prow = rows(prev["Agreements"])
+_, prow = prev_table("Agreements")
 pmap = {d["Agreement_ID"]: d for _, d in prow}
 ws = new["Agreements"]
 hdr, nrow = rows(ws)
@@ -2452,7 +2523,7 @@ for r, d in nrow:
 log(f"Agreements: {n} review cells carried over")
 
 # --- Manual red flags
-_, prow = rows(prev["Red Flags"])
+_, prow = prev_table("Red Flags")
 manual = [d for _, d in prow if d.get("Source") == "Manual"]
 ws = new["Red Flags"]
 hdr, nrow = rows(ws)
@@ -2479,28 +2550,42 @@ log(f"Red Flags: {len(manual)} manual flag(s) carried over")
 
 # --- Financials / FX: copied as they are
 for sheet, tbl in (("Financials", "tblFinancials"), ("FX", "tblFX")):
-    if sheet not in prev.sheetnames or sheet not in new.sheetnames:
+    if sheet not in new.sheetnames:
         continue
-    pws, nws = prev[sheet], new[sheet]
-    hdr = [c.value for c in nws[1]]
-    phdr = [c.value for c in pws[1]]
-    data = []
-    for r in range(2, pws.max_row + 1):
-        row = {h: pws.cell(row=r, column=j + 1).value for j, h in enumerate(phdr) if h}
-        if any(v not in (None, "") for v in row.values()):
-            data.append(row)
+    _, data = prev_table(sheet)
+    data = [d for _, d in data]
     if not data:
         continue
+    nws = new[sheet]
+    hdr = [c.value for c in nws[1]]
+    fmts = {j: nws.cell(row=2, column=j).number_format for j in range(1, len(hdr) + 1)}
     for r in range(2, nws.max_row + 1):
         for j in range(1, len(hdr) + 1):
             nws.cell(row=r, column=j).value = None
     for i, row in enumerate(data):
         for j, h in enumerate(hdr, 1):
             c = nws.cell(row=i + 2, column=j, value=row.get(h))
-            src = pws.cell(row=2, column=phdr.index(h) + 1) if h in phdr else nws.cell(row=2, column=j)
-            c.number_format = src.number_format
+            c.number_format = fmts[j]
     nws.tables[tbl].ref = f"A1:{L(len(hdr))}{len(data) + 1}"
     log(f"{sheet}: {len(data)} row(s) carried over")
+
+# --- Bench weights: your weights kept by Field_ID; new fields keep the default
+if "Bench Weights" in new.sheetnames:
+    _, data = prev_table("Bench Weights")
+    pw = {d.get("Field_ID"): d for _, d in data if d.get("Field_ID")}
+    nws = new["Bench Weights"]
+    hdr = [c.value for c in nws[1]]
+    H = {h: i + 1 for i, h in enumerate(hdr)}
+    n = 0
+    for r in range(2, nws.max_row + 1):
+        fid = nws.cell(row=r, column=H["Field_ID"]).value
+        if fid in pw:
+            for col in ("Weight", "Notes"):
+                v = pw[fid].get(col)
+                if v not in (None, "") and v != nws.cell(row=r, column=H[col]).value:
+                    nws.cell(row=r, column=H[col], value=v)
+                    n += 1
+    log(f"Bench Weights: {n} value(s) carried over")
 
 new.calculation.fullCalcOnLoad = True
 new.save(new_path)
@@ -2770,7 +2855,8 @@ def profile(aid, fid, party):
 
 # ---------------------------------------------------------------- compare
 ids = sorted(AG)
-fields = [f for f in DICT if (DICT[f].get("Bench_Type") or DICT[f].get("Bench_Bank") or DICT[f].get("Bench_Cpty"))]
+fields = [f for f in DICT if any(DICT[f].get(k) not in (None, "", "Not compared")
+                                 for k in ("Bench_Type", "Bench_Bank", "Bench_Cpty"))]
 PROF = {}
 for aid in ids:
     for fid in fields:
@@ -2850,6 +2936,81 @@ for col in ("Q", "V"):
         mid_color="FFFFFF", end_type="num", end_value=1, end_color="BFD9CB"))
 ws.freeze_panes = "J2"
 ws.sheet_properties.tabColor = "6B7B73"
+
+# ---------------------------------------------------------------- summary + ranking
+WEIGHTS = {}
+if "Bench Weights" in wb.sheetnames:
+    for r in table(wb["Bench Weights"]):
+        if r.get("Field_ID"):
+            w = num(r.get("Weight"))
+            WEIGHTS[r["Field_ID"]] = 1.0 if w is None else w
+pos_by = {}                      # (aid, fid) -> [positions] in own peer group, comparable tests only
+for r in rows_out:
+    aid, grp, fid, n, posv = r[0], r[3], r[5], r[12], r[16]
+    if grp == "All" or not n or posv is None:
+        continue
+    pos_by.setdefault((aid, fid), []).append(posv)
+key_fields = [f for f in DICT if DICT[f].get("Matrix_Label") and f in fields]
+summ = []
+for aid in ids:
+    fp = {fid: sum(v) / len(v) for (a_, fid), v in pos_by.items() if a_ == aid}
+    wsum = sum(WEIGHTS.get(f, 1.0) for f in fp if WEIGHTS.get(f, 1.0) > 0)
+    score = (sum(fp[f] * WEIGHTS.get(f, 1.0) for f in fp if WEIGHTS.get(f, 1.0) > 0) / wsum) if wsum else None
+    summ.append(dict(aid=aid, grp=PEER_GROUP.get(AG[aid].get("Sub_Type"), "Other"), score=score, fp=fp,
+                     n=len(fp), worst=sum(1 for v in fp.values() if v == 0), best=sum(1 for v in fp.values() if v == 1)))
+# rank within group: 1 = best; ties share a rank; agreements without score are unranked
+for g in {x["grp"] for x in summ}:
+    grp_rows = [x for x in summ if x["grp"] == g and x["score"] is not None]
+    grp_rows.sort(key=lambda x: -x["score"])
+    prev_score, prev_rank = None, 0
+    for i, x in enumerate(grp_rows, 1):
+        rank = prev_rank if prev_score is not None and abs(x["score"] - prev_score) < 1e-9 else i
+        x["rank"], x["of"] = rank, len(grp_rows)
+        prev_score, prev_rank = x["score"], rank
+summ.sort(key=lambda x: (x["grp"], x.get("rank") or 9999, x["aid"]))
+ws = wb["Benchmark Summary"] if "Benchmark Summary" in wb.sheetnames else wb.create_sheet("Benchmark Summary")
+for row in ws.iter_rows(min_row=1, max_row=ws.max_row):
+    for c in row:
+        c.value = None
+scols = ["Peer_Group", "Rank", "Of", "Agreement_ID", "Counterparty", "Sub_Type", "Score", "Fields_Compared",
+         "Worst_In_Group", "Best_In_Group"] + [DICT[f]["Matrix_Label"] for f in key_fields]
+for j, h in enumerate(scols, 1):
+    c = ws.cell(row=1, column=j, value=h)
+    c.font = hfont
+    c.fill = PatternFill("solid", fgColor="006A4E" if j <= 10 else "6B7B73")
+    c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    ws.column_dimensions[L(j)].width = [20, 6, 5, 15, 30, 9, 8, 9, 9, 9][j - 1] if j <= 10 else 11
+ws.row_dimensions[1].height = 42
+for i, x in enumerate(summ, 2):
+    vals = [x["grp"], x.get("rank"), x.get("of"), x["aid"], AG[x["aid"]].get("Counterparty"),
+            AG[x["aid"]].get("Sub_Type"), x["score"], x["n"], x["worst"], x["best"]] + \
+           [x["fp"].get(f) for f in key_fields]
+    for j, v in enumerate(vals, 1):
+        c = ws.cell(row=i, column=j, value=v)
+        c.font = base
+        if j == 7 or j > 10:
+            c.number_format = "0%"
+lastS = max(len(summ) + 1, 2)
+if "tblBenchSummary" not in ws.tables:
+    t = Table(displayName="tblBenchSummary", ref=f"A1:{L(len(scols))}{lastS}")
+    t.tableStyleInfo = TableStyleInfo(name="TableStyleLight1", showRowStripes=False)
+    ws.add_table(t)
+else:
+    ws.tables["tblBenchSummary"].ref = f"A1:{L(len(scols))}{lastS}"
+ws.conditional_formatting.add(f"G2:G{lastS}", ColorScaleRule(
+    start_type="num", start_value=0, start_color="F8D7DA", mid_type="num", mid_value=0.5,
+    mid_color="FFFFFF", end_type="num", end_value=1, end_color="BFD9CB"))
+ws.conditional_formatting.add(f"K2:{L(len(scols))}{lastS}", ColorScaleRule(
+    start_type="num", start_value=0, start_color="F8D7DA", mid_type="num", mid_value=0.5,
+    mid_color="FFFFFF", end_type="num", end_value=1, end_color="BFD9CB"))
+ws.freeze_panes = "E2"
+note_row = lastS + 2
+ws.cell(row=note_row, column=1, value=(
+    "Score = weighted average of field positions vs own peer group (1 = best for the bank, 0 = worst); each field = "
+    "average of its tests; fields without a comparable peer skipped; weights on Bench Weights. Field columns = position "
+    "per key field. No threshold applied – ranking only.")).font = Font(name="Arial", size=8, italic=True, color="6B7B73")
+log(f"Benchmark Summary: {len(summ)} agreements ranked within {len({x['grp'] for x in summ})} peer group(s)")
+
 wb.calculation.fullCalcOnLoad = True
 wb.save(path)
 log(f"Benchmark sheet written ({len(rows_out)} rows) – {path}")
@@ -2993,6 +3154,12 @@ def _run(tmp, script, argv):
             print(f"[run] {script}: stopped - {e.code}", flush=True)
             return 1
         return 0
+    except Exception as e:  # noqa: BLE001 – one failing step must not stop the others
+        import traceback
+        print(f"[run] {script}: FAILED - {type(e).__name__}: {e}", flush=True)
+        print("[run] (details below; the other steps continue)", flush=True)
+        traceback.print_exc()
+        return 1
 
 
 def _read_text(path):
