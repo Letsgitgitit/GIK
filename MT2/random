@@ -1,57 +1,45 @@
-"""Find the formula Excel removes from sheet9 (Terms) of the tracker.
+"""Second check on the Terms row Excel repairs.
 
-Usage (workbooks closed):
-  python xlcheck.py ISDA_CSA_Master_Tracker.xlsx                 -> summary of sheet9 formulas
-  python xlcheck.py ISDA_CSA_Master_Tracker.xlsx repaired.xlsx   -> cells whose formula Excel removed
-Full detail goes to xlcheck.txt.
+Usage (workbook closed):  python xlcheck2.py ISDA_CSA_Master_Tracker.xlsx 1263
+Writes everything to xlcheck2.txt and prints a short summary.
 """
-import collections
+import re
 import sys
+import unicodedata
 
 import openpyxl
 
-orig = sys.argv[1] if len(sys.argv) > 1 else "ISDA_CSA_Master_Tracker.xlsx"
-rep = sys.argv[2] if len(sys.argv) > 2 else None
+path, rn = sys.argv[1], int(sys.argv[2])
+ws = openpyxl.load_workbook(path).worksheets[8]
+hdr = {c.column: c.value for c in ws[1]}
+H = {v: k for k, v in hdr.items()}
 out = []
 
+# 1) is this row's formula identical to every other row's (row number removed)?
+def norm(f, r):
+    return re.sub(rf"(?<![0-9A-Z])([A-Z]{{1,3}}){r}(?!\d)", r"\1#", str(f))
 
-def say(s=""):
-    out.append(s)
+col = H["Display"]
+tmpl = norm(ws.cell(row=2, column=col).value, 2)
+diff = [r for r in range(2, ws.max_row + 1)
+        if ws.cell(row=r, column=col).data_type == "f" and norm(ws.cell(row=r, column=col).value, r) != tmpl]
+out.append(f"Display formulas differing from row 2: {len(diff)} {diff[:10]}")
 
+# 2) unusual characters in this row's text cells
+for name in ("Text", "Choice", "Note", "Excerpt", "Agreement_ID", "Field_ID", "Doc", "Clause"):
+    v = ws.cell(row=rn, column=H[name]).value
+    if not isinstance(v, str):
+        continue
+    odd = sorted({f"U+{ord(ch):04X} {unicodedata.name(ch, '?')}" for ch in v
+                  if ord(ch) > 0x7E or ord(ch) < 0x20})
+    out.append(f"{name}: {len(v)} chars; non-ASCII / control: {odd if odd else 'none'}")
+out.append("Text (full): " + repr(ws.cell(row=rn, column=H["Text"]).value))
+out.append("Display formula (full): " + str(ws.cell(row=rn, column=col).value))
 
-ws = openpyxl.load_workbook(orig).worksheets[8]
-hdr = {c.column: c.value for c in ws[1]}
-say(f"sheet9 = {ws.title}")
-
-if not rep:
-    count = collections.Counter(hdr.get(c.column) for r in ws.iter_rows(min_row=2) for c in r if c.data_type == "f")
-    say(f"formulas per column: {dict(count)}")
-else:
-    ws2 = openpyxl.load_workbook(rep).worksheets[8]
-    lost = []
-    for r in ws.iter_rows(min_row=2):
-        for c in r:
-            if c.data_type == "f" and ws2.cell(row=c.row, column=c.column).data_type != "f":
-                lost.append(c)
-    say(f"formulas removed by Excel: {len(lost)}")
-    for c in lost[:10]:
-        row = {hdr.get(j): ws.cell(row=c.row, column=j).value for j in hdr}
-        say(f"--- {c.coordinate} [{hdr.get(c.column)}]  Agreement={row.get('Agreement_ID')}  Field={row.get('Field_ID')}  Party={row.get('Party')}")
-        for k in ("Status", "Amount", "Ccy", "Pct", "Period", "Number", "Unit", "Date", "Choice", "Text",
-                  "Fallback_Amount", "Fallback_Trigger", "Cond_Metric", "Cond_From", "Cond_To", "Operator"):
-            if row.get(k) not in (None, ""):
-                say(f"    {k}: {repr(row[k])[:200]}")
-        say(f"    formula: {str(c.value)[:300]}")
-
-with open("xlcheck.txt", "w", encoding="utf-8") as fh:
+with open("xlcheck2.txt", "w", encoding="utf-8") as fh:
     fh.write("\n".join(out) + "\n")
-print("\n".join(out[:40]))
-print("full detail: xlcheck.txt")
+print("\n".join(o[:300] for o in out[:-2]))
+print("full detail: xlcheck2.txt")
 
 
-
-python xlcheck.py ISDA_CSA_Master_Tracker.xlsx repaired.xlsx
-
-
-
-
+python xlcheck2.py ISDA_CSA_Master_Tracker.xlsx 1263
