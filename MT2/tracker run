@@ -1151,14 +1151,15 @@ ws["G1"].font = f_sub
 
 ws = wb.create_sheet("Benchmark Summary")
 scols = ["Peer_Group", "Rank", "Of", "Agreement_ID", "Counterparty", "Sub_Type", "Score", "Fields_Compared",
-         "Worst_In_Group", "Best_In_Group"]
-header(ws, 1, scols, widths=[20, 6, 5, 15, 30, 9, 8, 9, 9, 9])
+         "Worst_In_Group", "Best_In_Group", "Why_This_Rank"]
+header(ws, 1, scols, widths=[20, 6, 5, 15, 30, 9, 8, 9, 9, 9, 70])
 ws["A2"] = "(filled by the benchmark step of each build)"
 ws["A2"].font = f_sub
 name("S_ID", "'Benchmark Summary'!$D$2:$D$1000")
 name("S_Rank", "'Benchmark Summary'!$B$2:$B$1000")
 name("S_Of", "'Benchmark Summary'!$C$2:$C$1000")
 name("S_Score", "'Benchmark Summary'!$G$2:$G$1000")
+name("S_Why", "'Benchmark Summary'!$K$2:$K$1000")
 
 # ================================================================== Red Flags
 step("Red Flags")
@@ -1386,6 +1387,16 @@ dv = DataValidation(type="list", formula1="=A_ID", allow_blank=True)
 ws.add_data_validation(dv)
 dv.add("C2")
 ws["D2"] = "← pick from the list"
+ws["F2"] = "Peer position – why this rank"
+ws["F2"].font = f_bold
+ws.merge_cells("F3:O7")
+ws["F3"] = ('=IF($C$2="","",IFERROR(IF(INDEX(S_Why,MATCH($C$2,S_ID,0))="","Not ranked yet – no comparable peer",'
+            'INDEX(S_Why,MATCH($C$2,S_ID,0))),"Not ranked yet – no comparable peer"))')
+ws["F3"].font = f_base
+ws["F3"].alignment = Alignment(wrap_text=True, vertical="top")
+ws["F3"].fill = fill_band
+for rr in range(3, 8):
+    ws.row_dimensions[rr].height = 24
 ws["D2"].font = f_sub
 info = [("Counterparty", '=IFERROR(INDEX(A_Cpty,MATCH($C$2,A_ID,0))&"","")'),
         ("Sub-type", '=IFERROR(INDEX(A_SubType,MATCH($C$2,A_ID,0))&"","")'),
@@ -2075,8 +2086,10 @@ def styles_row2(ws, ncol):
                 copy.copy(ws.cell(row=2, column=j).alignment)) for j in range(1, ncol + 1)}
 
 
-def put(ws, r, j, v, sty):
+def put(ws, r, j, v, sty, formula=False):
     c = ws.cell(row=r, column=j, value=v)
+    if isinstance(v, str) and not formula:
+        c.data_type = "s"          # extracted text is always text, never read as a formula
     c.number_format, c.font, c.alignment = sty[j]
 
 
@@ -2158,7 +2171,7 @@ for i, row in enumerate(allrows):
         put(ws, r, H[h], row.get(h), sty)
     for j, fx in ftpl.items():
         col = openpyxl.utils.get_column_letter(j)
-        put(ws, r, j, Translator(fx, origin=f"{col}2").translate_formula(f"{col}{r}"), sty)
+        put(ws, r, j, Translator(fx, origin=f"{col}2").translate_formula(f"{col}{r}"), sty, formula=True)
     if i and i % 200 == 0:
         log(f"Terms: {i} rows written")
 ws.tables["tblTerms"].ref = f"A1:{openpyxl.utils.get_column_letter(len(hdr))}{max(len(allrows) + 1, 2)}"
@@ -2196,7 +2209,7 @@ if "Entities" in wb.sheetnames:
             put(ws, r, H[h], vals.get(h), sty)
         for j, fx in ftpl.items():
             col = openpyxl.utils.get_column_letter(j)
-            put(ws, r, j, Translator(fx, origin=f"{col}2").translate_formula(f"{col}{r}"), sty)
+            put(ws, r, j, Translator(fx, origin=f"{col}2").translate_formula(f"{col}{r}"), sty, formula=True)
     if not keepE:
         for j, fx in ftpl.items():
             ws.cell(row=2, column=j, value=fx)
@@ -2236,7 +2249,7 @@ for i, vals in enumerate(keepF):
         put(ws, r, H[h], vals.get(h), sty)
     for j, fx in ftpl.items():
         col = openpyxl.utils.get_column_letter(j)
-        put(ws, r, j, Translator(fx, origin=f"{col}2").translate_formula(f"{col}{r}"), sty)
+        put(ws, r, j, Translator(fx, origin=f"{col}2").translate_formula(f"{col}{r}"), sty, formula=True)
 if not keepF:   # keep the formula row alive in an empty sheet
     for j, fx in ftpl.items():
         ws.cell(row=2, column=j, value=fx)
@@ -2481,6 +2494,12 @@ def rows(ws):
     return hdr, out
 
 
+def _txt(c):
+    if isinstance(c.value, str):
+        c.data_type = "s"
+    return c
+
+
 def norm(x):
     return re.sub(r"\s+", " ", str(x or "")).strip().lower()
 
@@ -2499,7 +2518,7 @@ if "Entities" in prev.sheetnames and "Entities" in new.sheetnames:
         if k in keep:
             for col in ("RICOS_ID", "Notes"):
                 if keep[k].get(col) not in (None, ""):
-                    ws.cell(row=r, column=H[col], value=keep[k][col])
+                    _txt(ws.cell(row=r, column=H[col], value=keep[k][col]))
             used.add(k)
     log(f"Entities: {len(used)} RICOS / notes carried over")
     for k in set(keep) - used:
@@ -2518,7 +2537,7 @@ for r, d in nrow:
         continue
     for col in ("Reviewed_By", "Reviewed_On", "Notes"):
         if col in H and p.get(col) not in (None, ""):
-            ws.cell(row=r, column=H[col], value=p[col])
+            _txt(ws.cell(row=r, column=H[col], value=p[col]))
             n += 1
 log(f"Agreements: {n} review cells carried over")
 
@@ -2538,7 +2557,7 @@ for i, d in enumerate(manual):
     for h in hdr:
         if h and H[h] not in ftpl:
             v = f"RF{nxt:03d}" if h == "Flag_ID" else d.get(h)
-            c = ws.cell(row=r, column=H[h], value=v)
+            c = _txt(ws.cell(row=r, column=H[h], value=v))
             src = ws.cell(row=2, column=H[h])
             c.number_format, c.font, c.alignment = src.number_format, copy.copy(src.font), copy.copy(src.alignment)
     for j, fx in ftpl.items():
@@ -2564,7 +2583,7 @@ for sheet, tbl in (("Financials", "tblFinancials"), ("FX", "tblFX")):
             nws.cell(row=r, column=j).value = None
     for i, row in enumerate(data):
         for j, h in enumerate(hdr, 1):
-            c = nws.cell(row=i + 2, column=j, value=row.get(h))
+            c = _txt(nws.cell(row=i + 2, column=j, value=row.get(h)))
             c.number_format = fmts[j]
     nws.tables[tbl].ref = f"A1:{L(len(hdr))}{len(data) + 1}"
     log(f"{sheet}: {len(data)} row(s) carried over")
@@ -2786,7 +2805,7 @@ def profile(aid, fid, party):
     # 'Not elected' on a pure lower/higher field = no limit
     if dirn in (LOWER, HIGHER) and st1 == "Not elected":
         for k in ("USD (applicable tier)", "%"):
-            add(k, sign * math.inf, "no limit (not elected)", "", lvl_dir)
+            add(k, sign * math.inf, "not elected", "", lvl_dir)
         return out
     if not present:
         return out
@@ -2968,28 +2987,142 @@ for g in {x["grp"] for x in summ}:
         x["rank"], x["of"] = rank, len(grp_rows)
         prev_score, prev_rank = x["score"], rank
 summ.sort(key=lambda x: (x["grp"], x.get("rank") or 9999, x["aid"]))
+# ---------------------------------------------------------------- why this rank (plain English, from the numbers)
+ROWS_BY = {}
+for r in rows_out:
+    if r[3] != "All" and r[12]:
+        ROWS_BY.setdefault((r[0], r[5]), []).append(r)
+
+
+def label(fid, party):
+    lab = DICT[fid].get("Matrix_Label") or DICT[fid].get("Field")
+    return f"{lab} ({party})" if party in ("Bank", "Cpty") else lab
+
+
+def peer_range(aid, fid, party, test, grp):
+    vals = []
+    for p in ids:
+        if p == aid or PEER_GROUP.get(AG[p].get("Sub_Type")) != grp:
+            continue
+        o = PROF.get((p, fid, party), {}).get(test)
+        if o and o[0] is not None:
+            vals.append(o)
+    if not vals:
+        return ""
+    vals.sort(key=lambda v: v[0])             # score: higher = better for the bank
+    worst, best = vals[0][1], vals[-1][1]
+    return f"peers {best}" if best == worst else f"peers: best {best}, worst {worst}"
+
+
+def phrase(r, drag):
+    aid, grp, fid, party, test, text, basis, n, b, s_, w = r[0], r[3], r[5], r[7], r[8], r[9], r[10], r[12], r[13], r[14], r[15]
+    lab = label(fid, party)
+    tags = []
+    if basis and "assumed" in str(basis):
+        tags.append("assumed tier, no NAV on file")
+    if n <= 2:
+        tags.append(f"only {n} peer{'s' if n > 1 else ''}")
+    if test == "Has it":
+        tag = f" ({'; '.join(tags)})" if tags else ""
+        d = DICT[fid].get("Bench_Bank") if party == "Bank" else DICT[fid].get("Bench_Cpty")
+        d = d if DICT[fid].get("Scope") == "Each" else DICT[fid].get("Bench_Type")
+        has = text == "Yes"
+        n_have = s_ if has else (w if d == PB else b)
+        if not has and d == PW:
+            n_have = w
+        if has:
+            if drag:          # having it is worse
+                core = f"{lab}: present – no peer has one" if s_ == 0 else f"{lab}: present – {s_} of {n} peers also have one"
+            else:             # having it is better
+                core = f"{lab}: present – {b} of {n} peers have none"
+        else:
+            if drag:          # not having it is worse
+                core = f"{lab}: none – {w} of {n} peers have one"
+            else:             # not having it is better
+                core = f"{lab}: none – {b} of {n} peers have one"
+        return core + tag
+    rng = peer_range(aid, fid, party, test, grp)
+    rel = f"worse than {w} of {n}" if drag else f"better than {b} of {n}"
+    tst = "" if test in ("Ranked", "Rating", "%", "USD (applicable tier)") or test.startswith("Number") else f" [{test}]"
+    bits = ([rng] if rng and test != "Ranked" else []) + tags
+    return f"{lab}: {text}{tst} – {rel}" + (f" ({'; '.join(bits)})" if bits else "")
+
+
+WHY = {}
+for x in summ:
+    aid = x["aid"]
+    if x["score"] is None:
+        WHY[aid] = "No comparable peer in its group yet – not ranked."
+        continue
+    contrib = []
+    for fid, posv in x["fp"].items():
+        wgt = WEIGHTS.get(fid, 1.0)
+        if wgt <= 0:
+            continue
+        contrib.append((wgt * (posv - 0.5), fid))
+    drags = sorted([c for c in contrib if c[0] < 0])[:3]
+    sups = sorted([c for c in contrib if c[0] > 0], reverse=True)[:3]
+
+    def lead(fid, worst):
+        rs = ROWS_BY.get((aid, fid), [])
+        rs = [r for r in rs if r[16] is not None]
+        return (min if worst else max)(rs, key=lambda r: r[16]) if rs else None
+
+    lines = [f"Rank {x['rank']} of {x['of']} in {x['grp']} (score {x['score']:.0%})."]
+    if drags:
+        lines.append("Pulling it down:")
+        for i, (_, fid) in enumerate(drags, 1):
+            r = lead(fid, True)
+            if r:
+                lines.append(f"  {i}. {phrase(r, True)}")
+    if sups:
+        lines.append("Supporting it:")
+        for i, (_, fid) in enumerate(sups, 1):
+            r = lead(fid, False)
+            if r:
+                lines.append(f"  {i}. {phrase(r, False)}")
+    cav = []
+    no_peer = {r[5] for r in rows_out if r[0] == aid and r[3] != "All" and not r[12]}
+    no_peer -= set(x["fp"])
+    if no_peer:
+        cav.append(f"{len(no_peer)} field(s) with a value but no comparable peer")
+    if any("assumed" in str(r[10]) for r in rows_out if r[0] == aid and r[3] != "All"):
+        cav.append("some tiered amounts use the assumed worst tier (no NAV on file)")
+    if x["of"] and x["of"] <= 3:
+        cav.append(f"small peer group ({x['of']} agreements)")
+    if cav:
+        lines.append("Caveats: " + "; ".join(cav) + ".")
+    WHY[aid] = "\n".join(lines)
+for x in summ:
+    x["why"] = WHY.get(x["aid"], "")
+
 ws = wb["Benchmark Summary"] if "Benchmark Summary" in wb.sheetnames else wb.create_sheet("Benchmark Summary")
 for row in ws.iter_rows(min_row=1, max_row=ws.max_row):
     for c in row:
         c.value = None
 scols = ["Peer_Group", "Rank", "Of", "Agreement_ID", "Counterparty", "Sub_Type", "Score", "Fields_Compared",
-         "Worst_In_Group", "Best_In_Group"] + [DICT[f]["Matrix_Label"] for f in key_fields]
+         "Worst_In_Group", "Best_In_Group", "Why_This_Rank"] + [DICT[f]["Matrix_Label"] for f in key_fields]
 for j, h in enumerate(scols, 1):
     c = ws.cell(row=1, column=j, value=h)
     c.font = hfont
-    c.fill = PatternFill("solid", fgColor="006A4E" if j <= 10 else "6B7B73")
+    c.fill = PatternFill("solid", fgColor="006A4E" if j <= 11 else "6B7B73")
     c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-    ws.column_dimensions[L(j)].width = [20, 6, 5, 15, 30, 9, 8, 9, 9, 9][j - 1] if j <= 10 else 11
+    ws.column_dimensions[L(j)].width = [20, 6, 5, 15, 30, 9, 8, 9, 9, 9, 80][j - 1] if j <= 11 else 11
 ws.row_dimensions[1].height = 42
 for i, x in enumerate(summ, 2):
     vals = [x["grp"], x.get("rank"), x.get("of"), x["aid"], AG[x["aid"]].get("Counterparty"),
-            AG[x["aid"]].get("Sub_Type"), x["score"], x["n"], x["worst"], x["best"]] + \
+            AG[x["aid"]].get("Sub_Type"), x["score"], x["n"], x["worst"], x["best"], x["why"]] + \
            [x["fp"].get(f) for f in key_fields]
     for j, v in enumerate(vals, 1):
         c = ws.cell(row=i, column=j, value=v)
         c.font = base
-        if j == 7 or j > 10:
+        if isinstance(v, str):
+            c.data_type = "s"
+        if j == 7 or j > 11:
             c.number_format = "0%"
+        if j == 11:
+            c.alignment = Alignment(wrap_text=True, vertical="top")
+    ws.row_dimensions[i].height = max(15, 12 * (str(x["why"]).count("\n") + 1))
 lastS = max(len(summ) + 1, 2)
 if "tblBenchSummary" not in ws.tables:
     t = Table(displayName="tblBenchSummary", ref=f"A1:{L(len(scols))}{lastS}")
@@ -3000,7 +3133,7 @@ else:
 ws.conditional_formatting.add(f"G2:G{lastS}", ColorScaleRule(
     start_type="num", start_value=0, start_color="F8D7DA", mid_type="num", mid_value=0.5,
     mid_color="FFFFFF", end_type="num", end_value=1, end_color="BFD9CB"))
-ws.conditional_formatting.add(f"K2:{L(len(scols))}{lastS}", ColorScaleRule(
+ws.conditional_formatting.add(f"L2:{L(len(scols))}{lastS}", ColorScaleRule(
     start_type="num", start_value=0, start_color="F8D7DA", mid_type="num", mid_value=0.5,
     mid_color="FFFFFF", end_type="num", end_value=1, end_color="BFD9CB"))
 ws.freeze_panes = "E2"
@@ -3009,6 +3142,19 @@ ws.cell(row=note_row, column=1, value=(
     "Score = weighted average of field positions vs own peer group (1 = best for the bank, 0 = worst); each field = "
     "average of its tests; fields without a comparable peer skipped; weights on Bench Weights. Field columns = position "
     "per key field. No threshold applied – ranking only.")).font = Font(name="Arial", size=8, italic=True, color="6B7B73")
+# hover comment on the matrix 'Peer rank' cell of each agreement
+from openpyxl.comments import Comment as _C
+if "Recap Matrix" in wb.sheetnames:
+    m = wb["Recap Matrix"]
+    hdr4 = [c.value for c in m[4]]
+    if "Peer rank" in hdr4:
+        pc = hdr4.index("Peer rank") + 1
+        order_ag = [a.get("Agreement_ID") for a in table(wb["Agreements"]) if a.get("Agreement_ID")]
+        for i, aid in enumerate(order_ag):
+            if WHY.get(aid):
+                cm = _C(WHY[aid], "benchmark")
+                cm.width, cm.height = 520, 30 + 16 * (WHY[aid].count("\n") + 1)
+                m.cell(row=5 + i, column=pc).comment = cm
 log(f"Benchmark Summary: {len(summ)} agreements ranked within {len({x['grp'] for x in summ})} peer group(s)")
 
 wb.calculation.fullCalcOnLoad = True
