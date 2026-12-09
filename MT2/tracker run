@@ -1517,6 +1517,8 @@ for n in ("Recap Matrix", "Deep Dive", "Validation"):
 for n in ("Agreements", "Entities", "Terms", "Red Flags", "Financials", "FX", "Bench Weights"):
     wb[n].sheet_properties.tabColor = GREEN
 wb.active = 1
+from tracker_common import ascii_formulas
+ascii_formulas(wb)
 wb.save(OUT)
 step(f"saved {OUT}")
 '''
@@ -1660,6 +1662,61 @@ def heal_formulas(wb, sheets=("Terms", "Agreements", "Entities", "Red Flags"), s
     if fixed:
         say(f"[guard] {fixed} damaged formula(s) rebuilt before saving")
     return fixed
+
+
+def ascii_formula(f):
+    """Rewrite non-ASCII characters inside formula strings as UNICHAR(n), so the stored
+    formula is pure ASCII (e.g. "⚠ " -> ""&_xlfn.UNICHAR(9888)&" "). Excel shows the same result."""
+    if not isinstance(f, str) or not f.startswith("=") or f.isascii():
+        return f
+    out, inq, i = [], False, 0
+    while i < len(f):
+        ch = f[i]
+        if ch == '"':
+            if inq and i + 1 < len(f) and f[i + 1] == '"':
+                out.append('""')
+                i += 2
+                continue
+            inq = not inq
+            out.append(ch)
+        elif inq and ord(ch) > 127:
+            out.append(f'"&_xlfn.UNICHAR({ord(ch)})&"')
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def ascii_formulas(wb):
+    n = 0
+    for ws in wb.worksheets:
+        for row in ws.iter_rows():
+            for c in row:
+                v = c.value
+                if isinstance(v, str) and v.startswith("=") and not v.isascii():
+                    c.value = ascii_formula(v)
+                    n += 1
+    return n
+
+
+def verify_saved(path, sheets=("Terms", "Agreements", "Entities", "Red Flags"), say=print):
+    """Re-open the saved file and confirm no formula came out damaged."""
+    wb = openpyxl.load_workbook(path, read_only=True)
+    bad = []
+    for name in sheets:
+        if name not in wb.sheetnames:
+            continue
+        for row in wb[name].iter_rows():
+            for c in row:
+                v = c.value
+                if isinstance(v, str) and v.startswith("=") and _broken(v):
+                    bad.append(f"{name}!{c.coordinate} ({len(v)} chars, ends ...{v[-25:]!r})")
+    wb.close()
+    if bad:
+        say(f"[check] SAVED FILE HAS {len(bad)} DAMAGED FORMULA(S): " + "; ".join(bad[:10]))
+    else:
+        say("[check] saved file re-read: all formulas intact")
+    return bad
 '''
 
 SOURCES['load_terms.py'] = r'''"""Validate an extraction output and load it into the tracker workbook.
@@ -1695,7 +1752,7 @@ import sys
 import openpyxl
 from openpyxl.formula.translate import Translator
 
-from tracker_common import (heal_formulas, read_reference, parties_for, log, ALL_VALUE_KEYS, EVIDENCE_KEYS,
+from tracker_common import (heal_formulas, ascii_formulas, read_reference, parties_for, log, ALL_VALUE_KEYS, EVIDENCE_KEYS,
                             JSON_TO_COL, KEY_LIST)
 
 ap = argparse.ArgumentParser()
@@ -2319,6 +2376,7 @@ else:
     shutil.copy2(a.workbook, bak)
     log(f"backup: {bak}")
     dest = a.workbook
+ascii_formulas(wb)
 heal_formulas(wb, say=log)
 wb.save(dest)
 log(f"saved {dest} – open in Excel (formulas recalculate on open), then check the Validation sheet")
@@ -2663,7 +2721,8 @@ if "Bench Weights" in new.sheetnames:
     log(f"Bench Weights: {n} value(s) carried over")
 
 new.calculation.fullCalcOnLoad = True
-from tracker_common import heal_formulas
+from tracker_common import heal_formulas, ascii_formulas
+ascii_formulas(new)
 heal_formulas(new)
 new.save(new_path)
 log(f"saved {new_path}")
@@ -3150,9 +3209,65 @@ for x in summ:
         cav.append(f"small peer group ({x['of']} agreements)")
     if cav:
         lines.append("Caveats: " + "; ".join(cav) + ".")
+    lines.append(f"All {len(contrib)} fields: Rank Detail sheet.")
     WHY[aid] = "\n".join(lines)
 for x in summ:
     x["why"] = WHY.get(x["aid"], "")
+
+# --- full breakdown: every field behind each score (the summary text shows the top 3 each way)
+DETAIL = []
+for x in summ:
+    if x["score"] is None:
+        continue
+    aid = x["aid"]
+    tot_w = sum(WEIGHTS.get(f, 1.0) for f in x["fp"] if WEIGHTS.get(f, 1.0) > 0) or 1
+    for fid, posv in x["fp"].items():
+        wgt = WEIGHTS.get(fid, 1.0)
+        if wgt <= 0:
+            continue
+        imp = wgt * (posv - 0.5)
+        drag = imp < 0
+        rs = [r for r in ROWS_BY.get((aid, fid), []) if r[16] is not None]
+        r = (min if drag else max)(rs, key=lambda q: q[16]) if rs else None
+        DETAIL.append([x["grp"], x["rank"], x["of"], aid, AG[aid].get("Counterparty"), label(fid, r[7]) if r else (DICT[fid].get("Matrix_Label") or fid),
+                       fid, wgt, posv, imp / tot_w,
+                       "Pulling down" if imp < 0 else ("Supporting" if imp > 0 else "Neutral"),
+                       phrase(r, drag) if r else ""])
+DETAIL.sort(key=lambda d: (str(d[0]), d[1] or 999, str(d[3]), d[9]))
+if "Rank Detail" in wb.sheetnames:
+    del wb["Rank Detail"]
+wd = wb.create_sheet("Rank Detail", wb.sheetnames.index("Benchmark Summary") + 1 if "Benchmark Summary" in wb.sheetnames else None)
+dcols = ["Peer_Group", "Rank", "Of", "Agreement_ID", "Counterparty", "Field", "Field_ID", "Weight", "Field_Position",
+         "Effect_On_Score", "Direction", "Explanation"]
+for j, h in enumerate(dcols, 1):
+    c = wd.cell(row=1, column=j, value=h)
+    c.font = hfont
+    c.fill = PatternFill("solid", fgColor="006A4E")
+    c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    wd.column_dimensions[L(j)].width = [20, 6, 5, 15, 30, 24, 16, 8, 9, 9, 13, 90][j - 1]
+for i, d in enumerate(DETAIL, 2):
+    for j, v in enumerate(d, 1):
+        c = wd.cell(row=i, column=j, value=v)
+        c.font = base
+        if isinstance(v, str):
+            c.data_type = "s"
+        if j == 9:
+            c.number_format = "0%"
+        if j == 10:
+            c.number_format = "+0.0%;-0.0%;0.0%"
+lastD = max(len(DETAIL) + 1, 2)
+t = Table(displayName="tblRankDetail", ref=f"A1:{L(len(dcols))}{lastD}")
+t.tableStyleInfo = TableStyleInfo(name="TableStyleLight1", showRowStripes=True)
+wd.add_table(t)
+wd.conditional_formatting.add(f"I2:I{lastD}", ColorScaleRule(
+    start_type="num", start_value=0, start_color="F8D7DA", mid_type="num", mid_value=0.5,
+    mid_color="FFFFFF", end_type="num", end_value=1, end_color="BFD9CB"))
+wd.freeze_panes = "F2"
+wd.cell(row=lastD + 2, column=1, value=(
+    "One row per field behind each agreement's score, worst first. Field_Position: 1 = best for the bank vs peers, "
+    "0 = worst. Effect_On_Score: how far that field moves the score from neutral (50%), weighted. "
+    "Filter Agreement_ID to see one agreement in full.")).font = Font(name="Arial", size=8, italic=True, color="6B7B73")
+log(f"Rank Detail: {len(DETAIL)} field rows")
 
 ws = wb["Benchmark Summary"] if "Benchmark Summary" in wb.sheetnames else wb.create_sheet("Benchmark Summary")
 for row in ws.iter_rows(min_row=1, max_row=ws.max_row):
@@ -3216,9 +3331,11 @@ if "Recap Matrix" in wb.sheetnames:
 log(f"Benchmark Summary: {len(summ)} agreements ranked within {len({x['grp'] for x in summ})} peer group(s)")
 
 wb.calculation.fullCalcOnLoad = True
-from tracker_common import heal_formulas
+from tracker_common import heal_formulas, ascii_formulas, verify_saved
+ascii_formulas(wb)
 heal_formulas(wb)
 wb.save(path)
+verify_saved(path)
 log(f"Benchmark sheet written ({len(rows_out)} rows) – {path}")
 '''
 
@@ -3423,6 +3540,13 @@ def cmd_prompt(args):
 def cmd_build(args):
     out = os.path.abspath(_opt(args, "--out", "ISDA_CSA_Master_Tracker.xlsx"))
     previous = _opt(args, "--previous")
+    parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # folder above the script's folder
+    review_dir = os.path.abspath(_opt(args, "--review-dir", os.path.join(parent, "Reviews")))
+    backup_dir = os.path.abspath(_opt(args, "--backup-dir", os.path.join(parent, "Backups")))
+    for d in (review_dir, backup_dir):
+        os.makedirs(d, exist_ok=True)
+    print(f"[run] review files -> {review_dir}", flush=True)
+    print(f"[run] backups      -> {backup_dir}", flush=True)
     no_carry = "--no-carry" in args
     args = [a for a in args if a != "--no-carry"]
     flags = [a for a in args if a.startswith("--")]
@@ -3457,7 +3581,7 @@ def cmd_build(args):
         sys.exit(f"[run] {out} is open (probably in Excel) - close it and run again")
     if "--dry-run" not in flags and not no_carry and previous is None and os.path.exists(out):
         stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-        previous = out.replace(".xlsx", f".bak-{stamp}.xlsx")
+        previous = os.path.join(backup_dir, os.path.basename(out).replace(".xlsx", f".bak-{stamp}.xlsx"))
         shutil.copy2(out, previous)
         print(f"[run] existing workbook backed up to {previous} (manual inputs will be carried over)", flush=True)
 
@@ -3467,7 +3591,7 @@ def cmd_build(args):
     failed = []
     for aid, fs in groups.items():
         print(f"[run] ---- {aid}", flush=True)
-        argv = ["--workbook", target] + fs + ["--out", target, "--review-dir", os.path.dirname(out)] + flags
+        argv = ["--workbook", target] + fs + ["--out", target, "--review-dir", review_dir] + flags
         if _run(tmp, "load_terms.py", argv):
             failed.append(aid)
     if previous and not no_carry and "--dry-run" not in flags:
