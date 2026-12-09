@@ -1605,6 +1605,61 @@ def read_reference(path):
 
 def parties_for(f):
     return ["Both"] if f["scope"] == "Both" else ["Bank", "Cpty"]
+
+
+# --- formula integrity guard -------------------------------------------------
+# Every formula column in the data tables is the same formula filled down. If a
+# cell's formula comes out damaged (unbalanced brackets / quotes), Excel removes
+# it on open ("Removed Records: Formula"). Before each save we rebuild such cells
+# from the formula most rows in that column share.
+import re as _re
+from collections import Counter as _Counter
+
+_SENT = "\x00R\x00"
+
+
+def _norm(f, r):
+    return _re.sub(rf"(?<![0-9A-Za-z_$.])(\$?[A-Z]{{1,3}}\$?){r}(?!\d)", lambda m: m.group(1) + _SENT, f)
+
+
+def _broken(f):
+    if f.count('"') % 2:
+        return True
+    depth, inq = 0, False
+    for ch in f:
+        if ch == '"':
+            inq = not inq
+        elif not inq:
+            depth += ch == "("
+            depth -= ch == ")"
+            if depth < 0:
+                return True
+    return depth != 0
+
+
+def heal_formulas(wb, sheets=("Terms", "Agreements", "Entities", "Red Flags"), say=print):
+    fixed = 0
+    for name in sheets:
+        if name not in wb.sheetnames:
+            continue
+        ws = wb[name]
+        for col in ws.iter_cols(min_row=2):
+            cells = [c for c in col if isinstance(c.value, str) and c.value.startswith("=")]
+            if len(cells) < 3:
+                continue
+            forms = _Counter(_norm(c.value, c.row) for c in cells)
+            tpl, n = forms.most_common(1)[0]
+            if n < 0.8 * len(cells) or _broken(tpl):
+                continue
+            for c in cells:
+                if _broken(c.value):
+                    good = tpl.replace(_SENT, str(c.row))
+                    say(f"[guard] {name}!{c.coordinate}: damaged formula ({len(c.value)} chars) rebuilt ({len(good)} chars)")
+                    c.value = good
+                    fixed += 1
+    if fixed:
+        say(f"[guard] {fixed} damaged formula(s) rebuilt before saving")
+    return fixed
 '''
 
 SOURCES['load_terms.py'] = r'''"""Validate an extraction output and load it into the tracker workbook.
@@ -1640,7 +1695,7 @@ import sys
 import openpyxl
 from openpyxl.formula.translate import Translator
 
-from tracker_common import (read_reference, parties_for, log, ALL_VALUE_KEYS, EVIDENCE_KEYS,
+from tracker_common import (heal_formulas, read_reference, parties_for, log, ALL_VALUE_KEYS, EVIDENCE_KEYS,
                             JSON_TO_COL, KEY_LIST)
 
 ap = argparse.ArgumentParser()
@@ -2264,6 +2319,7 @@ else:
     shutil.copy2(a.workbook, bak)
     log(f"backup: {bak}")
     dest = a.workbook
+heal_formulas(wb, say=log)
 wb.save(dest)
 log(f"saved {dest} – open in Excel (formulas recalculate on open), then check the Validation sheet")
 '''
@@ -2607,6 +2663,8 @@ if "Bench Weights" in new.sheetnames:
     log(f"Bench Weights: {n} value(s) carried over")
 
 new.calculation.fullCalcOnLoad = True
+from tracker_common import heal_formulas
+heal_formulas(new)
 new.save(new_path)
 log(f"saved {new_path}")
 '''
@@ -3158,6 +3216,8 @@ if "Recap Matrix" in wb.sheetnames:
 log(f"Benchmark Summary: {len(summ)} agreements ranked within {len({x['grp'] for x in summ})} peer group(s)")
 
 wb.calculation.fullCalcOnLoad = True
+from tracker_common import heal_formulas
+heal_formulas(wb)
 wb.save(path)
 log(f"Benchmark sheet written ({len(rows_out)} rows) – {path}")
 '''
